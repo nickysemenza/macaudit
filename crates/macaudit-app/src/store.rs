@@ -205,7 +205,10 @@ pub struct AuditStore {
     scan_rx: Option<mpsc::Receiver<ScanEvent>>,
     rescan_rx: Option<mpsc::Receiver<ScanEvent>>,
     rescan_token: Option<CancellationToken>,
-    enriched_run: Option<RunId>,
+    rescan_gen: u64,
+    rescan_active: Option<(ScannerId, u64)>,
+    superseded_main_sections: BTreeSet<ScannerId>,
+    needs_correlation: bool,
 
     // Full in-memory scan data (no loaded-page truncation!)
     pub findings: BTreeMap<ScannerId, BTreeMap<FindingId, Finding>>,
@@ -321,7 +324,10 @@ impl AuditStore {
             scan_rx: None,
             rescan_rx: None,
             rescan_token: None,
-            enriched_run: None,
+            rescan_gen: 0,
+            rescan_active: None,
+            superseded_main_sections: BTreeSet::new(),
+            needs_correlation: false,
             findings: BTreeMap::new(),
             status: BTreeMap::new(),
             dir_tree: None,
@@ -394,6 +400,8 @@ impl AuditStore {
             tok.cancel();
         }
         self.rescan_rx = None;
+        self.rescan_active = None;
+        self.superseded_main_sections.clear();
         let expanded = expand_input_root(&root.display().to_string(), &self.paths.home);
         let request = RunRequest {
             selected_root: expanded.clone(),
@@ -416,7 +424,7 @@ impl AuditStore {
                 self.root_error = None;
                 self.scan_cancelled = false;
                 self.scan_rx = Some(rx);
-                self.enriched_run = None;
+                self.needs_correlation = true;
                 self.findings.clear();
                 self.dir_tree = None;
                 self.footprints.clear();
@@ -472,7 +480,29 @@ impl AuditStore {
         if let Some(tok) = self.rescan_token.take() {
             tok.cancel();
         }
+        if let Some((prev_section, _)) = self.rescan_active.take() {
+            if prev_section != section
+                && self
+                    .status
+                    .get(&prev_section)
+                    .is_some_and(|st| !st.is_terminal())
+            {
+                self.status.insert(
+                    prev_section,
+                    SectionStatus::Failed("Rescan interrupted".into()),
+                );
+            }
+        }
+        self.rescan_gen = self.rescan_gen.wrapping_add(1);
+        let gen = self.rescan_gen;
+        self.rescan_active = Some((section, gen));
+        self.superseded_main_sections.insert(section);
+        self.scan_cancelled = false;
+        self.needs_correlation = true;
         self.findings.remove(&section);
+        if section == ScannerId::Brew {
+            self.brew_graph = BrewGraph::default();
+        }
         self.status.insert(
             section,
             SectionStatus::Scanning {
@@ -488,7 +518,6 @@ impl AuditStore {
         self.rescan_rx = Some(rx);
         self.rescan_token = Some(token.clone());
 
-        let gen = self.run_id.0;
         let fake = self.fake;
         let paths = Arc::new(self.paths.with_fresh_measurements());
         let mut cfg = (*self.config).clone();
@@ -551,6 +580,9 @@ impl AuditStore {
         if let Some(tok) = self.rescan_token.take() {
             tok.cancel();
         }
+        self.scan_rx = None;
+        self.rescan_rx = None;
+        self.rescan_active = None;
         self.manager.cancel();
         for status in self.status.values_mut() {
             if !status.is_terminal() {
@@ -591,7 +623,15 @@ impl AuditStore {
         if let Some(rx) = &mut self.scan_rx {
             for _ in 0..512 {
                 match rx.try_recv() {
-                    Ok(ev) => drained.push(ev),
+                    Ok(ev) => {
+                        if !self.scan_cancelled
+                            && ev.generation() == self.run_id.0
+                            && !event_scanner(&ev)
+                                .is_some_and(|s| self.superseded_main_sections.contains(&s))
+                        {
+                            drained.push(ev);
+                        }
+                    }
                     Err(mpsc::error::TryRecvError::Empty) => break,
                     Err(mpsc::error::TryRecvError::Disconnected) => {
                         disconnected = true;
@@ -607,7 +647,14 @@ impl AuditStore {
         if let Some(rx) = &mut self.rescan_rx {
             for _ in 0..256 {
                 match rx.try_recv() {
-                    Ok(ev) => drained.push(ev),
+                    Ok(ev) => {
+                        if !self.scan_cancelled
+                            && self.rescan_active
+                                == event_scanner(&ev).map(|s| (s, ev.generation()))
+                        {
+                            drained.push(ev);
+                        }
+                    }
                     Err(mpsc::error::TryRecvError::Empty) => break,
                     Err(mpsc::error::TryRecvError::Disconnected) => {
                         rescan_disconnected = true;
@@ -619,26 +666,22 @@ impl AuditStore {
         if rescan_disconnected {
             self.rescan_rx = None;
             self.rescan_token = None;
+            self.rescan_active = None;
         }
         if !drained.is_empty() {
             let mut brew_dirty = false;
             for ev in drained {
-                if ev.generation() != self.run_id.0 {
-                    continue;
-                }
                 changed = true;
                 match ev {
                     ScanEvent::Started { scanner, .. } => {
-                        if !self.scan_cancelled {
-                            self.status.insert(
-                                scanner,
-                                SectionStatus::Scanning {
-                                    msg: String::new(),
-                                    done: 0,
-                                    total: None,
-                                },
-                            );
-                        }
+                        self.status.insert(
+                            scanner,
+                            SectionStatus::Scanning {
+                                msg: String::new(),
+                                done: 0,
+                                total: None,
+                            },
+                        );
                     }
                     ScanEvent::Progress {
                         scanner,
@@ -647,10 +690,8 @@ impl AuditStore {
                         total,
                         ..
                     } => {
-                        if !self.scan_cancelled {
-                            self.status
-                                .insert(scanner, SectionStatus::Scanning { msg, done, total });
-                        }
+                        self.status
+                            .insert(scanner, SectionStatus::Scanning { msg, done, total });
                     }
                     ScanEvent::Finding {
                         scanner, finding, ..
@@ -703,12 +744,12 @@ impl AuditStore {
             }
         }
 
-        // Run correlation once all scanners reach terminal state for this run.
-        if self.enriched_run != Some(self.run_id)
+        // Run correlation once all scanners reach terminal state for this run/rescan.
+        if self.needs_correlation
             && !self.status.is_empty()
             && self.status.values().all(SectionStatus::is_terminal)
         {
-            self.enriched_run = Some(self.run_id);
+            self.needs_correlation = false;
             let mut flat: BTreeMap<FindingId, Finding> = BTreeMap::new();
             for map in self.findings.values() {
                 for (id, f) in map {
@@ -1387,6 +1428,9 @@ impl AuditStore {
     }
 
     fn refresh_live_files_for(&mut self, dir: PathBuf) {
+        self.live_files.clear();
+        self.live_files_dir = None;
+        self.live_files_rx = None;
         if self.fake {
             self.live_files_dir = Some(dir);
             self.live_files = self
@@ -1692,6 +1736,17 @@ pub fn expand_input_root(input: &str, home: &Path) -> PathBuf {
     }
 }
 
+fn event_scanner(ev: &ScanEvent) -> Option<ScannerId> {
+    match ev {
+        ScanEvent::Started { scanner, .. }
+        | ScanEvent::Progress { scanner, .. }
+        | ScanEvent::Finding { scanner, .. }
+        | ScanEvent::Finished { scanner, .. }
+        | ScanEvent::Failed { scanner, .. } => Some(*scanner),
+        ScanEvent::DirTree { .. } | ScanEvent::Footprints { .. } => None,
+    }
+}
+
 pub fn is_brew_summary_row(f: &Finding) -> bool {
     f.kind == FindingKind::BrewFormula
         && f.meta.get("summary_row").and_then(|v| v.as_bool()) == Some(true)
@@ -1711,7 +1766,7 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(10);
         while Instant::now() < deadline {
             store.drain_events();
-            if !store.is_scanning() && store.enriched_run == Some(store.run_id) {
+            if !store.is_scanning() && !store.needs_correlation {
                 return;
             }
             std::thread::sleep(Duration::from_millis(15));
@@ -1792,21 +1847,90 @@ mod tests {
         let run_before = store.run_id;
         store.rescan_section(ScannerId::Brew);
         assert_eq!(store.run_id, run_before);
+        assert!(store.needs_correlation);
         assert_eq!(store.section_count(ScannerId::Apps), before_apps);
 
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while Instant::now() < deadline {
-            store.drain_events();
-            if store
-                .status
-                .get(&ScannerId::Brew)
-                .is_some_and(SectionStatus::is_terminal)
-            {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(15));
-        }
+        // Inject a stale main-channel event for Brew and verify it is ignored.
+        let (stale_tx, stale_rx) = mpsc::channel(4);
+        let stale_finding = Finding::new(FindingKind::BrewFormula, "stale-formula", "stale");
+        let stale_id = stale_finding.id;
+        let _ = stale_tx.try_send(ScanEvent::Finding {
+            scanner: ScannerId::Brew,
+            gen: run_before.0,
+            finding: Box::new(stale_finding),
+        });
+        store.scan_rx = Some(stale_rx);
+
+        drain_until_done(&mut store);
         assert!(store.section_count(ScannerId::Brew) > 0);
+        assert!(store.finding(stale_id).is_none());
+        assert!(!store.needs_correlation);
         assert_eq!(store.section_count(ScannerId::Apps), before_apps);
+    }
+
+    #[test]
+    fn cancel_scan_drops_late_events_and_sticks() {
+        let mut store = AuditStore::new(AppOptions {
+            home_override: None,
+            initial_root: None,
+            config_path: None,
+            fake: true,
+            offline: true,
+            rm_mode: false,
+        })
+        .expect("init store");
+
+        // Replace scan_rx with a controlled channel carrying queued post-cancel events.
+        let (tx, rx) = mpsc::channel(8);
+        let gen = store.run_id.0;
+        let late = Finding::new(FindingKind::BrewFormula, "late-after-cancel", "late");
+        let late_id = late.id;
+        let _ = tx.try_send(ScanEvent::Finding {
+            scanner: ScannerId::Brew,
+            gen,
+            finding: Box::new(late),
+        });
+        let _ = tx.try_send(ScanEvent::Finished {
+            scanner: ScannerId::Brew,
+            gen,
+            duration: Duration::from_millis(5),
+        });
+        store.scan_rx = Some(rx);
+
+        store.cancel_scan();
+        store.drain_events();
+
+        assert!(store.scan_cancelled);
+        assert!(store.finding(late_id).is_none());
+        assert!(matches!(
+            store.status.get(&ScannerId::Brew),
+            Some(SectionStatus::Failed(_))
+        ));
+    }
+
+    #[test]
+    fn navigate_explore_clears_previous_live_files_immediately() {
+        let mut store = AuditStore::new(AppOptions {
+            home_override: None,
+            initial_root: None,
+            config_path: None,
+            fake: true,
+            offline: true,
+            rm_mode: false,
+        })
+        .expect("init store");
+        drain_until_done(&mut store);
+
+        // Simulate real-mode folder switch with pre-existing live_files from an earlier folder.
+        store.fake = false;
+        let root = store.selected_root.clone();
+        store.live_files_dir = Some(root.join("old"));
+        store.live_files = vec![BigFile {
+            path: root.join("old/huge.bin"),
+            alloc: 1024 * 1024,
+        }];
+        store.navigate_explore(root.join("nonexistent-subdir"), true);
+        assert!(store.live_files.is_empty());
+        assert!(store.live_files_dir.is_none());
     }
 }

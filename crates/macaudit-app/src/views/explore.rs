@@ -252,17 +252,25 @@ pub fn render_explore(
     let children = store.explore_children_sorted();
     let total_alloc = summary.alloc;
 
-    // Build treemap inputs (top 24 folders + direct files residual)
-    let mut inputs: Vec<TreemapInput> = children
+    // Build treemap inputs from the largest 24 folders by allocated size,
+    // independent of the table's sort column/direction.
+    let mut largest_children = children.clone();
+    largest_children.sort_by(|a, b| b.alloc.cmp(&a.alloc).then_with(|| a.name.cmp(&b.name)));
+    let mut tile_color_by_path: std::collections::HashMap<std::path::PathBuf, usize> =
+        std::collections::HashMap::new();
+    let mut inputs: Vec<TreemapInput> = largest_children
         .iter()
         .take(24)
         .enumerate()
-        .map(|(i, child)| TreemapInput {
-            id: child.path.to_string_lossy().into_owned(),
-            label: child.name.clone(),
-            value: child.alloc,
-            color_index: i,
-            is_residual: false,
+        .map(|(i, child)| {
+            tile_color_by_path.insert(child.path.clone(), i);
+            TreemapInput {
+                id: child.path.to_string_lossy().into_owned(),
+                label: child.name.clone(),
+                value: child.alloc,
+                color_index: i,
+                is_residual: false,
+            }
         })
         .collect();
     let shown_children_sum: u64 = inputs.iter().map(|i| i.value).sum();
@@ -484,7 +492,11 @@ pub fn render_explore(
             .selected_explore
             .as_ref()
             .is_some_and(|s| s.path == child.path);
-        let swatch = theme.palette(idx);
+        let swatch = tile_color_by_path
+            .get(&child.path)
+            .copied()
+            .map(|ci| theme.palette(ci))
+            .unwrap_or(theme.surface_alt);
         let child_sel = ExploreSelection {
             path: child.path.clone(),
             is_file: false,
