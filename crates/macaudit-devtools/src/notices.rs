@@ -1,4 +1,4 @@
-use crate::metadata::{command_output, Metadata, Package};
+use crate::metadata::{Metadata, Package};
 use crate::Result;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -6,7 +6,6 @@ use std::collections::BTreeMap;
 use std::fmt::Write;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 #[cfg(test)]
 mod tests;
@@ -45,24 +44,6 @@ struct LockedPackage {
     version: String,
     source: Option<String>,
     checksum: Option<String>,
-}
-
-#[derive(Deserialize)]
-struct SwiftResolved {
-    pins: Vec<SwiftPin>,
-}
-
-#[derive(Deserialize)]
-struct SwiftPin {
-    identity: String,
-    location: String,
-    state: SwiftState,
-}
-
-#[derive(Deserialize)]
-struct SwiftState {
-    revision: String,
-    version: Option<String>,
 }
 
 fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T> {
@@ -159,12 +140,7 @@ fn preserved_files(
     Ok(files)
 }
 
-pub(crate) fn write(
-    root: &Path,
-    metadata: &Metadata,
-    output: &Path,
-    swift_checkouts: &[PathBuf],
-) -> Result<()> {
+pub(crate) fn write(root: &Path, metadata: &Metadata, output: &Path) -> Result<()> {
     let sidecar: Sidecar = read_json(&root.join("docs/licenses/manifest.json"))?;
     let lock_path = root.join("Cargo.lock");
     let locked: Lockfile = toml::from_str(
@@ -223,54 +199,6 @@ pub(crate) fn write(
                 eprintln!("{warning}");
             }
         }
-        append_files(&mut notices, &files)?;
-    }
-    let mut resolved: SwiftResolved = read_json(&root.join("swift/MacAuditKit/Package.resolved"))?;
-    let checkouts: Vec<_> = swift_checkouts
-        .iter()
-        .cloned()
-        .chain([
-            root.join("swift/MacAuditKit/.build/checkouts"),
-            root.join("build/DerivedData/SourcePackages/checkouts"),
-        ])
-        .collect();
-    resolved
-        .pins
-        .sort_by(|left, right| left.identity.cmp(&right.identity));
-    for pin in resolved.pins {
-        let directory = checkouts
-            .iter()
-            .map(|checkout| checkout.join(&pin.identity))
-            .find(|directory| directory.is_dir());
-        let files = if let Some(directory) = directory {
-            let files = license_files(&directory)?;
-            let revision = command_output(
-                Command::new("git")
-                    .arg("-C")
-                    .arg(&directory)
-                    .args(["rev-parse", "HEAD"]),
-                "git rev-parse HEAD",
-            )?;
-            if String::from_utf8(revision.stdout)?.trim() != pin.state.revision {
-                return Err(
-                    format!("Swift license checkout revision mismatch: {}", pin.identity).into(),
-                );
-            }
-            files
-        } else {
-            Vec::new()
-        };
-        if files.is_empty() {
-            missing.push(pin.identity.clone());
-        }
-        notices.push_str(&format!(
-            "\n{}\n{} {}\n{}\nRevision: {}\n",
-            "=".repeat(72),
-            pin.identity,
-            pin.state.version.as_deref().unwrap_or("None"),
-            pin.location,
-            pin.state.revision
-        ));
         append_files(&mut notices, &files)?;
     }
     if !missing.is_empty() {

@@ -1,61 +1,80 @@
 #!/usr/bin/env bash
-# Build the signed MacAudit.app from the current tree and launch it.
+# Build the GPUI MacAudit.app bundle from the current tree and launch it.
 #
-# Chains the three manual steps from the README (engine → xcframework +
-# bindings, xcodegen, xcodebuild) and opens the result. Builds are signed with
-# the Apple Development identity from apps/MacAudit/project.yml, so macOS
-# keeps its folder-access grants across rebuilds (an ad-hoc build, which is
-# what CI's CODE_SIGNING_ALLOWED=NO produces, re-prompts every time).
+#   scripts/run-app.sh [--release] [--fake] [--no-open]
 #
-#   scripts/run-app.sh [--release] [--fake] [--no-open] [--no-ffi]
-#
-#   --release   optimized engine + Release app configuration
-#   --fake      launch on the synthetic --fake findings (MACAUDIT_FAKE=1)
-#   --no-open   build only
-#   --no-ffi    skip scripts/build-ffi.sh (no Rust changes since last run)
+#   --release   optimized release build
+#   --fake      launch on synthetic --fake findings (MACAUDIT_FAKE=1)
+#   --no-open   build and assemble the bundle only
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
+ROOT=$(pwd)
 
-CONFIG=Debug
-FFI_FLAGS=(--debug)
+if ! command -v cargo >/dev/null 2>&1; then
+  for dir in "$HOME/.cargo/bin" /opt/homebrew/opt/rustup/bin /usr/local/opt/rustup/bin; do
+    if [ -x "$dir/cargo" ]; then
+      export PATH="$dir:$PATH"
+      break
+    fi
+  done
+fi
+
+PROFILE=debug
+CARGO_FLAGS=()
 FAKE=0
 OPEN=1
-FFI=1
 for arg in "$@"; do
   case "$arg" in
-    --release) CONFIG=Release; FFI_FLAGS=(--release) ;;
+    --release) PROFILE=release; CARGO_FLAGS+=(--release) ;;
     --fake) FAKE=1 ;;
     --no-open) OPEN=0 ;;
-    --no-ffi) FFI=0 ;;
     *) echo "unknown flag: $arg" >&2; exit 2 ;;
   esac
 done
 
-# Pin the arch so xcodebuild doesn't warn about "multiple matching destinations".
-case "$(uname -m)" in arm64) ARCH=arm64 ;; *) ARCH=x86_64 ;; esac
-DERIVED=build/DerivedData
-APP="$DERIVED/Build/Products/$CONFIG/MacAudit.app"
+echo "== cargo build -p macaudit-app ($PROFILE)"
+cargo build -p macaudit-app ${CARGO_FLAGS[@]+"${CARGO_FLAGS[@]}"}
 
-if [[ $FFI -eq 1 ]]; then
-  echo "== engine + bindings (${FFI_FLAGS[*]})"
-  scripts/build-ffi.sh "${FFI_FLAGS[@]}"
+TARGET_DIR=$(cargo devtools target-directory)
+BIN="$TARGET_DIR/$PROFILE/macaudit-app"
+APP="$ROOT/build/MacAudit.app"
+
+rm -rf "$APP"
+mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+cp "$BIN" "$APP/Contents/MacOS/MacAudit"
+chmod +x "$APP/Contents/MacOS/MacAudit"
+
+sed \
+  -e "s/@APP_VERSION@/0.0.0/g" \
+  -e "s/@BUILD_NUMBER@/1/g" \
+  "$ROOT/crates/macaudit-app/resources/Info.plist.in" \
+  > "$APP/Contents/Info.plist"
+printf 'APPL????' > "$APP/Contents/PkgInfo"
+
+if xcrun --find actool >/dev/null 2>&1; then
+  ICON_TMP=$(mktemp -d)
+  trap 'rm -rf "$ICON_TMP"' EXIT
+  xcrun actool "$ROOT/crates/macaudit-app/resources/AppIcon.icon" \
+    --compile "$APP/Contents/Resources" \
+    --output-format human-readable-text \
+    --app-icon AppIcon \
+    --include-all-app-icons \
+    --enable-on-demand-resources NO \
+    --development-region en \
+    --target-device mac \
+    --minimum-deployment-target 14.0 \
+    --platform macosx \
+    --output-partial-info-plist "$ICON_TMP/assetcatalog_generated_info.plist" >/dev/null || true
 fi
 
-echo "== xcodegen"
-xcodegen generate --spec apps/MacAudit/project.yml --quiet
-
-echo "== xcodebuild ($CONFIG)"
-xcodebuild -project apps/MacAudit/MacAudit.xcodeproj -scheme MacAudit \
-  -configuration "$CONFIG" -destination "platform=macOS,arch=$ARCH" \
-  -derivedDataPath "$DERIVED" -quiet \
-  ONLY_ACTIVE_ARCH=YES build  # the FFI above is this Mac's arch only; Release would otherwise also link x86_64
+SIGN_IDENTITY=${SIGN_IDENTITY:--}
+codesign --force --sign "$SIGN_IDENTITY" \
+  --entitlements "$ROOT/crates/macaudit-app/resources/MacAudit.entitlements" \
+  "$APP" >/dev/null
 
 echo "== $APP"
-codesign -dvv "$APP" 2>&1 | grep -E '^(Authority|TeamIdentifier)=' | head -2 || true
-
 if [[ $OPEN -eq 1 ]]; then
-  # `open` does not pass this shell's environment to the app; `--env` does.
   if [[ $FAKE -eq 1 ]]; then
     open --env MACAUDIT_FAKE=1 "$APP"
   else

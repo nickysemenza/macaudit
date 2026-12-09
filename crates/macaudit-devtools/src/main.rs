@@ -11,19 +11,14 @@ type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
 const USAGE: &str = "Usage: macaudit-devtools target-directory
        macaudit-devtools check-dependencies [--licenses]
-       macaudit-devtools third-party-notices OUTPUT [--swift-checkouts PATH ...]";
+       macaudit-devtools third-party-notices OUTPUT";
 
 #[derive(Debug, PartialEq)]
 enum Operation {
     Help,
     TargetDirectory,
-    CheckDependencies {
-        licenses: bool,
-    },
-    ThirdPartyNotices {
-        output: PathBuf,
-        swift_checkouts: Vec<PathBuf>,
-    },
+    CheckDependencies { licenses: bool },
+    ThirdPartyNotices { output: PathBuf },
 }
 
 fn parse_arguments(arguments: impl IntoIterator<Item = OsString>) -> Result<Operation> {
@@ -65,31 +60,10 @@ fn parse_arguments(arguments: impl IntoIterator<Item = OsString>) -> Result<Oper
         .into());
     }
     let mut output = None;
-    let mut swift_checkouts = Vec::new();
     let mut positional_only = false;
-    let mut remaining = remaining.into_iter();
-    while let Some(argument) = remaining.next() {
+    for argument in remaining {
         if !positional_only && argument == "--" {
             positional_only = true;
-        } else if !positional_only && argument == "--swift-checkouts" {
-            let checkout = remaining
-                .next()
-                .ok_or("--swift-checkouts requires a path")?;
-            if checkout.to_string_lossy().starts_with('-') && checkout != "-" {
-                return Err("--swift-checkouts requires a path".into());
-            }
-            swift_checkouts.push(PathBuf::from(checkout));
-        } else if !positional_only
-            && argument
-                .to_str()
-                .is_some_and(|value| value.starts_with("--swift-checkouts="))
-        {
-            swift_checkouts.push(PathBuf::from(
-                argument
-                    .to_str()
-                    .unwrap()
-                    .trim_start_matches("--swift-checkouts="),
-            ));
         } else if !positional_only && argument.to_string_lossy().starts_with('-') && argument != "-"
         {
             return Err(
@@ -103,7 +77,6 @@ fn parse_arguments(arguments: impl IntoIterator<Item = OsString>) -> Result<Oper
     }
     Ok(Operation::ThirdPartyNotices {
         output: output.ok_or("third-party-notices requires an output path")?,
-        swift_checkouts,
     })
 }
 
@@ -119,12 +92,9 @@ fn run(root: &Path, operation: Operation) -> Result<()> {
                 return Err(report.failures.join("\n").into());
             }
         }
-        Operation::ThirdPartyNotices {
-            output,
-            swift_checkouts,
-        } => {
+        Operation::ThirdPartyNotices { output } => {
             let metadata = metadata::load(root)?;
-            notices::write(root, &metadata, &output, &swift_checkouts)?;
+            notices::write(root, &metadata, &output)?;
             println!(
                 "Preserved third-party license texts in {}",
                 output.display()
@@ -156,7 +126,7 @@ mod tests {
     }
 
     #[test]
-    fn parses_subcommands_and_repeated_checkout_paths() {
+    fn parses_subcommands() {
         assert_eq!(
             parse(&["target-directory"]).unwrap(),
             Operation::TargetDirectory
@@ -166,17 +136,9 @@ mod tests {
             Operation::CheckDependencies { licenses: true }
         );
         assert_eq!(
-            parse(&[
-                "third-party-notices",
-                "--swift-checkouts",
-                "first checkout",
-                "notices.txt",
-                "--swift-checkouts=second",
-            ])
-            .unwrap(),
+            parse(&["third-party-notices", "notices.txt"]).unwrap(),
             Operation::ThirdPartyNotices {
                 output: PathBuf::from("notices.txt"),
-                swift_checkouts: vec![PathBuf::from("first checkout"), PathBuf::from("second")],
             }
         );
     }
@@ -190,15 +152,24 @@ mod tests {
             vec!["check-dependencies", "--unknown"],
             vec!["third-party-notices"],
             vec!["third-party-notices", "output", "second-output"],
-            vec!["third-party-notices", "output", "--swift-checkouts"],
-            vec![
-                "third-party-notices",
-                "output",
-                "--swift-checkouts",
-                "--unknown",
-            ],
+            vec!["third-party-notices", "--unknown"],
         ] {
-            assert!(parse(&arguments).is_err(), "{arguments:?}");
+            assert!(parse(&arguments).is_err(), "{arguments:?} should fail");
         }
+    }
+
+    #[test]
+    fn accepts_help_and_dash_prefixed_paths_after_double_dash() {
+        assert_eq!(parse(&["--help"]).unwrap(), Operation::Help);
+        assert_eq!(
+            parse(&["check-dependencies", "-h"]).unwrap(),
+            Operation::Help
+        );
+        assert_eq!(
+            parse(&["third-party-notices", "--", "--notices.txt"]).unwrap(),
+            Operation::ThirdPartyNotices {
+                output: PathBuf::from("--notices.txt"),
+            }
+        );
     }
 }

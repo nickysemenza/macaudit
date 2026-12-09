@@ -1,10 +1,6 @@
 //! Core domain types for the attribution axes (Projects, App Storage): what a
 //! resolver claims about a path, what accounting turns claims into per-owner
 //! numbers, and the environment resolvers read from.
-//!
-//! FFI-shaped on purpose: no tuples, no `&'static str` payloads on anything
-//! that crosses to Swift. The FFI mirror (`crates/macaudit-ffi`) swaps
-//! `PathBuf` for `String`; everything else copies field-for-field.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};

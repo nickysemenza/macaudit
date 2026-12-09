@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/macaudit-ffi", "crates/uniffi-bindgen", "crates/macaudit-devtools"]
+members = ["crates/macaudit-app", "crates/macaudit-devtools"]
 
 [package]
 name = "macaudit"
@@ -24,8 +24,8 @@ required-features = ["tui"]
 
 [features]
 default = ["tui"]
-# The ratatui front-end. Off for `macaudit-ffi`, which links the engine into
-# a static library for the SwiftUI app and has no terminal to draw on.
+# The ratatui front-end. Off for `macaudit-app`, which links the engine directly
+# into the native GPUI desktop app and has no terminal to draw on.
 tui = ["dep:ratatui", "dep:crossterm", "dep:tokio-stream", "dep:unicode-width"]
 
 [dependencies]

@@ -16,25 +16,18 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace --locked
 cargo test --no-default-features --lib --locked
 cargo bench --bench inventory
-scripts/build-ffi.sh --debug
-swift test --package-path swift/MacAuditKit --force-resolved-versions
-xcodegen generate --spec apps/MacAudit/project.yml
-xcodebuild -project apps/MacAudit/MacAudit.xcodeproj -scheme MacAudit \
-  -configuration Debug -destination 'platform=macOS' \
-  -derivedDataPath build/DerivedData -onlyUsePackageVersionsFromResolvedFile \
-  -skipMacroValidation ARCHS=arm64 ONLY_ACTIVE_ARCH=YES CODE_SIGNING_ALLOWED=NO test
+SIGN_IDENTITY=- scripts/package.sh 0.0.0-dev build/dist
 ```
 
-App tests use `MACAUDIT_APP_TESTS=1` and a fake engine. Never run an automatic
-real scan of a developer's Home as a test. All real filesystem fixtures use
-temporary directories with explicit roots. Old persisted files should be seeded
-with sentinel contents, then checked unchanged after launch, scan, refresh and
-exit.
+App tests run with `--fake` against the in-process engine. Never run an
+automatic real scan of a developer's Home as a test. All real filesystem
+fixtures use temporary directories with explicit roots. Old persisted files
+should be seeded with sentinel contents, then checked unchanged after launch,
+scan, refresh and exit.
 
 The Cargo graph checker validates declared package MSRVs and license metadata;
 it does not substitute for building with the supported compiler or preserving
-third-party notices in distribution. Swift dependencies are pinned in
-`swift/MacAuditKit/Package.resolved`; the application must resolve the same versions.
+third-party notices in distribution.
 
 Use the official Rust 1.93 toolchain for reproducible engine/native validation.
 Setting `MACOSX_DEPLOYMENT_TARGET=14.0` cannot lower the deployment floor of a

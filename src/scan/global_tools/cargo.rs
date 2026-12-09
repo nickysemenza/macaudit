@@ -68,6 +68,7 @@ fn read_crates2(path: &Path) -> Option<Vec<CrateRecord>> {
             }),
         });
     }
+    out.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.version.cmp(&b.version)));
     Some(out)
 }
 
