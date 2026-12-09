@@ -353,12 +353,22 @@ async fn inspect_repo(
     if ctx.cancelled() {
         return Err(crate::runner::CommandError::Cancelled);
     }
+    let wt_root = root.clone();
+    let worktrees = tokio::task::spawn_blocking(move || {
+        crate::attribution::projects::discovery::linked_worktrees(&wt_root)
+    })
+    .await
+    .unwrap_or_default();
+    if ctx.cancelled() {
+        return Err(crate::runner::CommandError::Cancelled);
+    }
     Ok(Some(build_finding(
         &root,
         &root_str,
         st,
         last_used,
         stash_count,
+        worktrees,
     )))
 }
 
@@ -408,7 +418,9 @@ fn build_finding(
     st: RepoStatus,
     last_used: Option<SystemTime>,
     stash_count: usize,
+    mut worktrees: Vec<PathBuf>,
 ) -> Finding {
+    worktrees.sort();
     let name = root
         .file_name()
         .map(|s| s.to_string_lossy().into_owned())
@@ -439,24 +451,38 @@ fn build_finding(
     if stash_count > 0 {
         bits.push(format!("{stash_count} stash(es)"));
     }
-    let detail = if bits.is_empty() {
+    let mut detail = if bits.is_empty() {
         "clean".to_string()
     } else {
         bits.join(", ")
     };
+    if !worktrees.is_empty() {
+        let count = worktrees.len();
+        let noun = if count == 1 { "worktree" } else { "worktrees" };
+        detail.push_str(&format!(" · {count} {noun}"));
+    }
+
+    let mut meta = json!({
+        "dirty": st.dirty,
+        "ahead": st.ahead,
+        "behind": st.behind,
+        "stash_count": stash_count,
+        "branch": st.branch,
+        "has_upstream": st.has_upstream,
+    });
+    if !worktrees.is_empty() {
+        let wt_strings: Vec<String> = worktrees.iter().map(|p| p.display().to_string()).collect();
+        if let Some(obj) = meta.as_object_mut() {
+            obj.insert("worktree_count".to_string(), json!(wt_strings.len()));
+            obj.insert("worktrees".to_string(), json!(wt_strings));
+        }
+    }
 
     let mut f = Finding::new(FindingKind::GitRepo, root_str, name)
         .path(root.to_path_buf())
         .detail(detail)
         .severity(severity)
-        .meta(json!({
-            "dirty": st.dirty,
-            "ahead": st.ahead,
-            "behind": st.behind,
-            "stash_count": stash_count,
-            "branch": st.branch,
-            "has_upstream": st.has_upstream,
-        }))
+        .meta(meta)
         .remedy(Remedy {
             label: "Reveal in Finder".into(),
             command: RemedyCommand::RevealInFinder {
@@ -931,5 +957,85 @@ mod tests {
         assert_eq!(f.severity, Severity::Info);
         assert_eq!(f.meta["dirty"], false);
         assert_eq!(f.meta["stash_count"], 0);
+        assert!(f.meta.get("worktrees").is_none());
+        assert!(f.meta.get("worktree_count").is_none());
+        assert_eq!(f.detail, "clean");
+    }
+
+    #[tokio::test]
+    async fn inspect_repo_populates_linked_worktrees_in_meta_and_detail() {
+        let home = tempfile::tempdir().unwrap();
+        let repo = home.path().join("dev/macaudit");
+        let wt_t3 = home.path().join(".t3/worktrees/macaudit/branch-b");
+        let wt_codex = home.path().join(".codex/worktrees/branch-a");
+        let wt_gone = home.path().join(".claude/worktrees/deleted");
+
+        std::fs::create_dir_all(repo.join(".git/worktrees/b")).unwrap();
+        std::fs::create_dir_all(repo.join(".git/worktrees/a")).unwrap();
+        std::fs::create_dir_all(repo.join(".git/worktrees/gone")).unwrap();
+        std::fs::create_dir_all(&wt_t3).unwrap();
+        std::fs::create_dir_all(&wt_codex).unwrap();
+
+        std::fs::write(
+            repo.join(".git/worktrees/b/gitdir"),
+            format!("{}\n", wt_t3.join(".git").display()),
+        )
+        .unwrap();
+        std::fs::write(
+            repo.join(".git/worktrees/a/gitdir"),
+            format!("{}\n", wt_codex.join(".git").display()),
+        )
+        .unwrap();
+        std::fs::write(
+            repo.join(".git/worktrees/gone/gitdir"),
+            format!("{}\n", wt_gone.join(".git").display()),
+        )
+        .unwrap();
+
+        let repo_s = repo.to_string_lossy().into_owned();
+        let runner = MockCommandRunner::new()
+            .on(
+                "git",
+                &[
+                    "--no-optional-locks",
+                    "-C",
+                    &repo_s,
+                    "status",
+                    "--porcelain=v2",
+                    "--branch",
+                ],
+                "# branch.head main\n# branch.upstream origin/main\n# branch.ab +0 -0\n",
+            )
+            .on(
+                "git",
+                &[
+                    "--no-optional-locks",
+                    "-C",
+                    &repo_s,
+                    "log",
+                    "-1",
+                    "--format=%ct",
+                ],
+                "1700000000\n",
+            )
+            .on(
+                "git",
+                &["--no-optional-locks", "-C", &repo_s, "stash", "list"],
+                "",
+            );
+
+        let (mut ctx, _rx, _repo_tx) = ctx_with(runner);
+        ctx.paths = Arc::new(Paths::from_home(home.path()));
+
+        let f = inspect_repo(&ctx, repo.clone())
+            .await
+            .unwrap()
+            .expect("finding produced");
+
+        let mut expected = vec![wt_codex.display().to_string(), wt_t3.display().to_string()];
+        expected.sort();
+        assert_eq!(f.meta["worktree_count"], 2);
+        assert_eq!(f.meta["worktrees"], json!(expected));
+        assert_eq!(f.detail, "clean · 2 worktrees");
     }
 }

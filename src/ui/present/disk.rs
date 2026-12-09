@@ -10,6 +10,14 @@ fn detail(_: &Finding, m: &mut MetaView<'_>, _ctx: &DetailCtx) -> Vec<Field> {
     m.skip("group");
     out.extend(kv_str(m, "artifact", "Artifact"));
     out.extend(kv_str(m, "category", "Category"));
+    let roots = m.list("roots").unwrap_or_default();
+    if roots.len() > 1 {
+        let formatted: Vec<String> = roots
+            .iter()
+            .map(|r| fmt::abbrev_home(std::path::Path::new(r)))
+            .collect();
+        out.push(kv("Roots", formatted.join(", ")));
+    }
     if let Some(stale) = m.bool("stale") {
         out.push(kv("Stale", yes_no(stale)));
     }

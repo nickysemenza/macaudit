@@ -191,8 +191,7 @@ fn render_finding_inspector(
                                 "Explore",
                                 theme,
                                 cx.listener(move |this, _, _, cx| {
-                                    this.store.navigate_explore(dir.clone(), true);
-                                    cx.notify();
+                                    this.navigate_explore(dir.clone(), true, cx);
                                 }),
                             ))
                         })
@@ -206,6 +205,85 @@ fn render_finding_inspector(
                         )),
                 ),
         );
+    }
+
+    // Linked worktrees (e.g. GitRepo findings with meta["worktrees"])
+    let worktrees = f.meta_strs("worktrees");
+    if !worktrees.is_empty() {
+        let mut wt_box = div()
+            .p_3()
+            .rounded_lg()
+            .bg(theme.surface)
+            .border_1()
+            .border_color(theme.border_subtle)
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(theme.text_muted)
+                            .child("Linked Worktrees"),
+                    )
+                    .child(badge(
+                        worktrees.len().to_string(),
+                        theme.text_muted,
+                        theme.surface_alt,
+                    )),
+            );
+
+        for (idx, wt) in worktrees.into_iter().enumerate() {
+            let wt_path = std::path::PathBuf::from(&wt);
+            let disp = fmt::abbreviate_home(&wt_path, store.home());
+            let p_reveal = wt_path.clone();
+            let p_explore = wt_path;
+            wt_box = wt_box.child(
+                div()
+                    .p_2()
+                    .rounded(px(5.0))
+                    .bg(theme.surface_alt)
+                    .border_1()
+                    .border_color(theme.border_subtle)
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.text)
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .child(disp),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap_1()
+                            .child(action_btn(
+                                SharedString::from(format!("insp-wt-reveal-{idx}")),
+                                "Reveal",
+                                theme,
+                                move |_, _, _| fmt::reveal_in_finder(&p_reveal),
+                            ))
+                            .child(action_btn(
+                                SharedString::from(format!("insp-wt-open-{idx}")),
+                                "Open",
+                                theme,
+                                cx.listener(move |this, _, _, cx| {
+                                    this.navigate_explore(p_explore.clone(), true, cx);
+                                }),
+                            )),
+                    ),
+            );
+        }
+        scroll = scroll.child(wt_box);
     }
 
     // Remedies & Mark button
@@ -420,8 +498,7 @@ fn render_explore_inspector(
                                 "Open Folder",
                                 theme,
                                 cx.listener(move |this, _, _, cx| {
-                                    this.store.navigate_explore(p_open.clone(), true);
-                                    cx.notify();
+                                    this.navigate_explore(p_open.clone(), true, cx);
                                 }),
                             ))
                         })
@@ -539,8 +616,7 @@ fn render_entry_inspector(
                             "Explore",
                             theme,
                             cx.listener(move |this, _, _, cx| {
-                                this.store.navigate_explore(p_explore.clone(), true);
-                                cx.notify();
+                                this.navigate_explore(p_explore.clone(), true, cx);
                             }),
                         ))
                         .child(action_btn(
@@ -656,13 +732,13 @@ fn render_summary_inspector(
 }
 
 fn action_btn(
-    id: &'static str,
+    id: impl Into<SharedString>,
     label: &'static str,
     theme: &Theme,
     on_click: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
 ) -> AnyElement {
     div()
-        .id(id)
+        .id(id.into())
         .px_2()
         .py_1()
         .rounded(px(5.0))

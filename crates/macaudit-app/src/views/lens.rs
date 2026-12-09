@@ -1,4 +1,4 @@
-use gpui::{div, prelude::*, px, relative, AnyElement, Context, SharedString};
+use gpui::{div, prelude::*, px, relative, uniform_list, AnyElement, Context, SharedString};
 use macaudit::attribution::model::{Axis, Footprint};
 use macaudit::model::ScannerId;
 
@@ -11,6 +11,18 @@ use crate::views::{badge, card, empty_state, kv_row};
 
 const TREEMAP_W: f32 = 1000.0;
 const TREEMAP_H: f32 = 420.0;
+
+enum OwnerDetailRow {
+    GroupHeader {
+        label: &'static str,
+        count: usize,
+        bytes: u64,
+    },
+    Entry {
+        group_idx: usize,
+        entry_idx: usize,
+    },
+}
 
 pub fn render_lens(
     app: &MacAuditApp,
@@ -41,27 +53,11 @@ pub fn render_lens(
         return empty_state(format!("Loading {title}"), subtitle, theme).into_any_element();
     };
 
-    let mut items: Vec<&Footprint> = set.footprints.iter().collect();
-    items.sort_by(|a, b| {
-        let ord = match store.lens_sort {
-            LensSortCol::Exclusive => a.exclusive.cmp(&b.exclusive),
-            LensSortCol::Reach => a.reach.cmp(&b.reach),
-            LensSortCol::Shared => a.shared.cmp(&b.shared),
-            LensSortCol::Name => a
-                .owner
-                .name
-                .to_ascii_lowercase()
-                .cmp(&b.owner.name.to_ascii_lowercase()),
-        };
-        if store.lens_sort_asc {
-            ord
-        } else {
-            ord.reverse()
-        }
-    });
+    let owner_indices = store.cached_lens_owners(axis);
 
     let mut root = div()
         .size_full()
+        .min_h_0()
         .flex()
         .flex_col()
         .bg(theme.bg)
@@ -70,6 +66,7 @@ pub fn render_lens(
     // Header
     root = root.child(
         div()
+            .flex_shrink_0()
             .px_4()
             .py_3()
             .bg(theme.surface)
@@ -96,7 +93,7 @@ pub fn render_lens(
                                     .child(title),
                             )
                             .child(badge(
-                                format!("{} owners", items.len()),
+                                format!("{} owners", owner_indices.len()),
                                 theme.text_muted,
                                 theme.surface_alt,
                             )),
@@ -141,7 +138,7 @@ pub fn render_lens(
             ),
     );
 
-    if items.is_empty() {
+    if owner_indices.is_empty() {
         return root
             .child(empty_state(
                 format!("No {title} found"),
@@ -152,9 +149,10 @@ pub fn render_lens(
     }
 
     if store.lens_view == ViewMode::Treemap {
-        let inputs: Vec<TreemapInput> = items
+        let inputs: Vec<TreemapInput> = owner_indices
             .iter()
             .take(36)
+            .filter_map(|&idx| set.footprints.get(idx))
             .enumerate()
             .map(|(i, fp)| TreemapInput {
                 id: fp.owner.key.clone(),
@@ -198,12 +196,22 @@ pub fn render_lens(
                     .p(px(2.0))
                     .cursor_pointer()
                     .on_hover(cx.listener(move |this, h: &bool, _, cx| {
-                        if *h {
-                            this.store.hovered_tile = Some(key_hover.clone());
+                        let changed = if *h {
+                            if this.store.hovered_tile.as_deref() != Some(key_hover.as_str()) {
+                                this.store.hovered_tile = Some(key_hover.clone());
+                                true
+                            } else {
+                                false
+                            }
                         } else if this.store.hovered_tile.as_deref() == Some(key_hover.as_str()) {
                             this.store.hovered_tile = None;
+                            true
+                        } else {
+                            false
+                        };
+                        if changed {
+                            cx.notify();
                         }
-                        cx.notify();
                     }))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.store.open_owner(axis, key_click.clone());
@@ -229,6 +237,7 @@ pub fn render_lens(
                                         .font_weight(gpui::FontWeight::SEMIBOLD)
                                         .text_color(txt)
                                         .whitespace_nowrap()
+                                        .overflow_hidden()
                                         .child(tile.label.clone()),
                                 )
                             })
@@ -237,6 +246,7 @@ pub fn render_lens(
                                     div()
                                         .text_xs()
                                         .text_color(txt)
+                                        .whitespace_nowrap()
                                         .child(fmt::bytes(tile.value)),
                                 )
                             }),
@@ -248,6 +258,7 @@ pub fn render_lens(
 
     // Table header
     let header = div()
+        .flex_shrink_0()
         .px_4()
         .py_2()
         .bg(theme.surface_alt)
@@ -296,98 +307,136 @@ pub fn render_lens(
             cx,
         )));
 
-    let mut rows = div()
-        .id("lens-rows")
-        .flex_1()
-        .overflow_y_scroll()
-        .flex()
-        .flex_col();
+    let row_count = owner_indices.len();
+    let theme = *theme;
 
-    for (idx, fp) in items.into_iter().enumerate() {
-        let key = fp.owner.key.clone();
-        let subtitle = fp
-            .owner
-            .path
-            .as_ref()
-            .map(|p| fmt::abbreviate_home(p, store.home()))
-            .unwrap_or_default();
-        rows = rows.child(
-            div()
-                .id(SharedString::from(format!("lens-row-{idx}")))
-                .px_4()
-                .py_2()
-                .border_b_1()
-                .border_color(theme.border_subtle)
-                .hover(|s| s.bg(theme.surface_hover))
-                .cursor_pointer()
-                .flex()
-                .items_center()
-                .gap_3()
-                .text_xs()
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.store.open_owner(axis, key.clone());
-                    cx.notify();
-                }))
-                .child(
+    let rows = uniform_list(
+        SharedString::from(format!("lens-rows-{axis:?}")),
+        row_count,
+        cx.processor(move |this, range: std::ops::Range<usize>, _window, cx| {
+            let app: &MacAuditApp = this;
+            let set = app.store.footprints.get(&axis);
+            let home = app.store.home();
+            let mut items = Vec::with_capacity(range.len());
+
+            for ix in range {
+                let Some(fp) = owner_indices
+                    .get(ix)
+                    .and_then(|&fp_idx| set.and_then(|s| s.footprints.get(fp_idx)))
+                else {
+                    items.push(div().w_full().h(px(46.0)).into_any_element());
+                    continue;
+                };
+                let key = fp.owner.key.clone();
+                let subtitle = fp
+                    .owner
+                    .path
+                    .as_ref()
+                    .map(|p| fmt::abbreviate_home(p, home))
+                    .unwrap_or_default();
+                let live_count = fp.processes.len() + fp.ports.len();
+
+                items.push(
                     div()
-                        .w(px(8.0))
-                        .h(px(8.0))
-                        .rounded(px(2.0))
-                        .bg(theme.palette(idx)),
-                )
-                .child(
-                    div()
-                        .flex_1()
+                        .id(SharedString::from(format!("lens-row-{ix}")))
+                        .w_full()
+                        .h(px(46.0))
+                        .px_4()
                         .overflow_hidden()
+                        .border_b_1()
+                        .border_color(theme.border_subtle)
+                        .hover(move |s| s.bg(theme.surface_hover))
+                        .cursor_pointer()
                         .flex()
-                        .flex_col()
+                        .items_center()
+                        .gap_3()
+                        .text_xs()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.store.open_owner(axis, key.clone());
+                            cx.notify();
+                        }))
                         .child(
                             div()
-                                .text_color(theme.text)
-                                .font_weight(gpui::FontWeight::MEDIUM)
-                                .child(fp.owner.name.clone()),
+                                .flex_shrink_0()
+                                .w(px(8.0))
+                                .h(px(8.0))
+                                .rounded(px(2.0))
+                                .bg(theme.palette(ix)),
                         )
-                        .when(!subtitle.is_empty(), |el| {
-                            el.child(
-                                div()
-                                    .text_color(theme.text_dim)
-                                    .overflow_hidden()
-                                    .whitespace_nowrap()
-                                    .child(subtitle),
-                            )
-                        }),
-                )
-                .when(!fp.processes.is_empty() || !fp.ports.is_empty(), |el| {
-                    el.child(badge(
-                        format!("{} live", fp.processes.len() + fp.ports.len()),
-                        theme.ok,
-                        theme.ok_bg,
-                    ))
-                })
-                .child(
-                    div()
-                        .w(px(100.0))
-                        .text_right()
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(theme.text)
-                        .child(fmt::bytes(fp.exclusive)),
-                )
-                .child(
-                    div()
-                        .w(px(90.0))
-                        .text_right()
-                        .text_color(theme.text_muted)
-                        .child(fmt::bytes(fp.shared)),
-                )
-                .child(
-                    div()
-                        .w(px(100.0))
-                        .text_right()
-                        .text_color(theme.text_muted)
-                        .child(fmt::bytes(fp.reach)),
-                ),
-        );
-    }
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .flex()
+                                .flex_col()
+                                .justify_center()
+                                .gap(px(1.0))
+                                .child(
+                                    div()
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .text_color(theme.text)
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .child(fp.owner.name.clone()),
+                                )
+                                .when(!subtitle.is_empty(), |el| {
+                                    el.child(
+                                        div()
+                                            .text_color(theme.text_dim)
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
+                                            .child(subtitle),
+                                    )
+                                }),
+                        )
+                        .when(live_count > 0, |el| {
+                            el.child(div().flex_shrink_0().child(badge(
+                                format!("{live_count} live"),
+                                theme.ok,
+                                theme.ok_bg,
+                            )))
+                        })
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .w(px(100.0))
+                                .text_right()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(theme.text)
+                                .child(fmt::bytes(fp.exclusive)),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .w(px(90.0))
+                                .text_right()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_color(theme.text_muted)
+                                .child(fmt::bytes(fp.shared)),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .w(px(100.0))
+                                .text_right()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_color(theme.text_muted)
+                                .child(fmt::bytes(fp.reach)),
+                        )
+                        .into_any_element(),
+                );
+            }
+
+            items
+        }),
+    )
+    .flex_1()
+    .w_full();
 
     root.child(header).child(rows).into_any_element()
 }
@@ -405,19 +454,27 @@ fn render_owner_detail(
         Axis::AppStorage => "← All App Storage",
     };
 
-    let mut scroll = div()
-        .id("owner-detail-scroll")
+    let mut root = div()
         .size_full()
-        .overflow_y_scroll()
+        .min_h_0()
         .bg(theme.bg)
-        .p_5()
         .flex()
         .flex_col()
-        .gap_4();
+        .overflow_hidden();
+
+    // Non-scrolling top section: header + summary metrics + worktrees + live processes/ports
+    let mut top = div()
+        .flex_shrink_0()
+        .px_5()
+        .pt_5()
+        .pb_3()
+        .flex()
+        .flex_col()
+        .gap_3();
 
     // Header bar
     let root_path = fp.owner.path.clone();
-    scroll = scroll.child(
+    top = top.child(
         div()
             .flex()
             .items_center()
@@ -476,8 +533,7 @@ fn render_owner_detail(
                                 .cursor_pointer()
                                 .hover(|s| s.bg(theme.surface_hover))
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.store.navigate_explore(p_explore.clone(), true);
-                                    cx.notify();
+                                    this.navigate_explore(p_explore.clone(), true, cx);
                                 }))
                                 .child("Explore"),
                         )
@@ -502,7 +558,7 @@ fn render_owner_detail(
     );
 
     // Summary metrics card
-    scroll = scroll.child(
+    top = top.child(
         card(theme)
             .child(
                 div()
@@ -524,90 +580,338 @@ fn render_owner_detail(
             }),
     );
 
-    // Groups & Entries
-    for (g_idx, group) in fp.groups.iter().enumerate() {
-        let mut g_card = card(theme).child(
+    // Linked worktrees strip (if any)
+    if !fp.worktrees.is_empty() {
+        let mut wt_list = div().flex().flex_wrap().items_center().gap_2();
+        for (w_idx, wt) in fp.worktrees.iter().take(8).enumerate() {
+            let disp = fmt::abbreviate_home(wt, store.home());
+            let p_explore = wt.clone();
+            wt_list = wt_list.child(
+                div()
+                    .id(SharedString::from(format!("owner-wt-{w_idx}")))
+                    .px_2()
+                    .py(px(3.0))
+                    .rounded(px(5.0))
+                    .bg(theme.surface_alt)
+                    .border_1()
+                    .border_color(theme.border_subtle)
+                    .text_xs()
+                    .text_color(theme.text)
+                    .cursor_pointer()
+                    .hover(|s| s.bg(theme.surface_hover))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.navigate_explore(p_explore.clone(), true, cx);
+                    }))
+                    .child(disp),
+            );
+        }
+        if fp.worktrees.len() > 8 {
+            wt_list = wt_list.child(badge(
+                format!("+{} more", fp.worktrees.len() - 8),
+                theme.text_muted,
+                theme.surface_alt,
+            ));
+        }
+        top = top.child(
             div()
+                .px_4()
+                .py_2()
+                .rounded_lg()
+                .bg(theme.surface)
+                .border_1()
+                .border_color(theme.border_subtle)
                 .flex()
-                .items_center()
-                .justify_between()
+                .flex_col()
+                .gap_2()
                 .child(
                     div()
-                        .text_sm()
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(theme.text)
-                        .child(group.kind.label()),
-                )
-                .child(
-                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
                         .text_xs()
                         .font_weight(gpui::FontWeight::SEMIBOLD)
                         .text_color(theme.text_muted)
-                        .child(fmt::bytes(group.bytes)),
-                ),
+                        .child("Worktrees")
+                        .child(badge(
+                            fp.worktrees.len().to_string(),
+                            theme.text_muted,
+                            theme.surface_alt,
+                        )),
+                )
+                .child(wt_list),
         );
-
-        for (e_idx, entry) in group.entries.iter().enumerate() {
-            let entry_clone = entry.clone();
-            let is_sel = store
-                .selected_entry
-                .as_ref()
-                .is_some_and(|s| s.path == entry.path && s.label == entry.label);
-            let path_text = fmt::abbreviate_home(&entry.path, store.home());
-            g_card = g_card.child(
-                div()
-                    .id(SharedString::from(format!("fp-entry-{g_idx}-{e_idx}")))
-                    .px_2()
-                    .py_1()
-                    .rounded(px(5.0))
-                    .bg(if is_sel {
-                        theme.surface_selected
-                    } else {
-                        gpui::transparent_black()
-                    })
-                    .hover(|s| if is_sel { s } else { s.bg(theme.surface_hover) })
-                    .cursor_pointer()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_3()
-                    .text_xs()
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.store.selected_entry = Some(entry_clone.clone());
-                        cx.notify();
-                    }))
-                    .child(
-                        div()
-                            .flex_1()
-                            .overflow_hidden()
-                            .flex()
-                            .flex_col()
-                            .child(
-                                div()
-                                    .text_color(theme.text)
-                                    .font_weight(gpui::FontWeight::MEDIUM)
-                                    .child(entry.label.clone()),
-                            )
-                            .child(
-                                div()
-                                    .text_color(theme.text_dim)
-                                    .overflow_hidden()
-                                    .whitespace_nowrap()
-                                    .child(path_text),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .font_weight(gpui::FontWeight::MEDIUM)
-                            .text_color(theme.text)
-                            .child(fmt::bytes(entry.bytes)),
-                    ),
-            );
-        }
-        scroll = scroll.child(g_card);
     }
 
-    scroll.into_any_element()
+    // Live processes & ports strip (if any)
+    if !fp.processes.is_empty() || !fp.ports.is_empty() {
+        let mut live_row = div().flex().flex_wrap().items_center().gap_2();
+        for proc_info in fp.processes.iter().take(6) {
+            live_row = live_row.child(badge(
+                format!("{} ({})", proc_info.name, proc_info.pid),
+                theme.ok,
+                theme.ok_bg,
+            ));
+        }
+        if fp.processes.len() > 6 {
+            live_row = live_row.child(badge(
+                format!("+{} procs", fp.processes.len() - 6),
+                theme.text_muted,
+                theme.surface_alt,
+            ));
+        }
+        for port in fp.ports.iter().take(8) {
+            live_row = live_row.child(badge(format!(":{port}"), theme.accent, theme.accent_bg));
+        }
+        top = top.child(
+            div()
+                .px_4()
+                .py_2()
+                .rounded_lg()
+                .bg(theme.surface)
+                .border_1()
+                .border_color(theme.border_subtle)
+                .flex()
+                .items_center()
+                .gap_3()
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .text_xs()
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(theme.text_muted)
+                        .child("Live"),
+                )
+                .child(live_row),
+        );
+    }
+
+    root = root.child(top);
+
+    // Flatten groups + entries into uniform-height rows for virtualization
+    let mut detail_rows: Vec<OwnerDetailRow> = Vec::new();
+    for (g_idx, group) in fp.groups.iter().enumerate() {
+        detail_rows.push(OwnerDetailRow::GroupHeader {
+            label: group.kind.label(),
+            count: group.entries.len(),
+            bytes: group.bytes,
+        });
+        for e_idx in 0..group.entries.len() {
+            detail_rows.push(OwnerDetailRow::Entry {
+                group_idx: g_idx,
+                entry_idx: e_idx,
+            });
+        }
+    }
+
+    let entries_frame = if detail_rows.is_empty() {
+        div()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .px_5()
+            .pb_5()
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .child(empty_state(
+                "No attributed entries",
+                "This owner has no individual filesystem entries.",
+                theme,
+            ))
+    } else {
+        let row_count = detail_rows.len();
+        let theme = *theme;
+        let list = uniform_list(
+            SharedString::from(format!("lens-owner-entries:{axis:?}:{}", fp.owner.key)),
+            row_count,
+            cx.processor(move |this, range: std::ops::Range<usize>, _window, cx| {
+                let app: &MacAuditApp = this;
+                let owner = app.store.current_owner(axis);
+                let home = app.store.home();
+                let selected_entry = app.store.selected_entry.as_ref();
+                let mut items = Vec::with_capacity(range.len());
+
+                for ix in range {
+                    let Some(row) = detail_rows.get(ix) else {
+                        items.push(div().w_full().h(px(40.0)).into_any_element());
+                        continue;
+                    };
+                    match row {
+                        OwnerDetailRow::GroupHeader {
+                            label,
+                            count,
+                            bytes,
+                        } => {
+                            let label = *label;
+                            let count = *count;
+                            let bytes = *bytes;
+                            items.push(
+                                div()
+                                    .id(SharedString::from(format!("fp-grp-{ix}")))
+                                    .w_full()
+                                    .h(px(40.0))
+                                    .px_4()
+                                    .overflow_hidden()
+                                    .bg(theme.surface_alt)
+                                    .border_b_1()
+                                    .border_color(theme.border_subtle)
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_3()
+                                    .text_xs()
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .overflow_hidden()
+                                            .flex()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                    .text_color(theme.text)
+                                                    .whitespace_nowrap()
+                                                    .child(label),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_color(theme.text_dim)
+                                                    .whitespace_nowrap()
+                                                    .child(format!("({count})")),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .whitespace_nowrap()
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(theme.text_muted)
+                                            .child(fmt::bytes(bytes)),
+                                    )
+                                    .into_any_element(),
+                            );
+                        }
+                        OwnerDetailRow::Entry {
+                            group_idx,
+                            entry_idx,
+                        } => {
+                            let Some(entry) = owner
+                                .and_then(|fp| fp.groups.get(*group_idx))
+                                .and_then(|g| g.entries.get(*entry_idx))
+                            else {
+                                items.push(div().w_full().h(px(40.0)).into_any_element());
+                                continue;
+                            };
+                            let entry_clone = entry.clone();
+                            let is_sel = selected_entry
+                                .is_some_and(|s| s.path == entry.path && s.label == entry.label);
+                            let path_text = fmt::abbreviate_home(&entry.path, home);
+                            items.push(
+                                div()
+                                    .id(SharedString::from(format!("fp-entry-{ix}")))
+                                    .w_full()
+                                    .h(px(40.0))
+                                    .px_4()
+                                    .overflow_hidden()
+                                    .border_b_1()
+                                    .border_color(theme.border_subtle)
+                                    .bg(if is_sel {
+                                        theme.surface_selected
+                                    } else {
+                                        gpui::transparent_black()
+                                    })
+                                    .hover(
+                                        move |s| {
+                                            if is_sel {
+                                                s
+                                            } else {
+                                                s.bg(theme.surface_hover)
+                                            }
+                                        },
+                                    )
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_3()
+                                    .text_xs()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.store.selected_entry = Some(entry_clone.clone());
+                                        cx.notify();
+                                    }))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .overflow_hidden()
+                                            .flex()
+                                            .flex_col()
+                                            .justify_center()
+                                            .gap(px(1.0))
+                                            .child(
+                                                div()
+                                                    .overflow_hidden()
+                                                    .whitespace_nowrap()
+                                                    .text_color(theme.text)
+                                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                                    .child(entry.label.clone()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_color(theme.text_dim)
+                                                    .overflow_hidden()
+                                                    .whitespace_nowrap()
+                                                    .child(path_text),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .whitespace_nowrap()
+                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                            .text_color(theme.text)
+                                            .child(fmt::bytes(entry.bytes)),
+                                    )
+                                    .into_any_element(),
+                            );
+                        }
+                    }
+                }
+
+                items
+            }),
+        )
+        .flex_1()
+        .w_full();
+
+        div()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .px_5()
+            .pb_5()
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .rounded_lg()
+                    .bg(theme.surface)
+                    .border_1()
+                    .border_color(theme.border_subtle)
+                    .overflow_hidden()
+                    .flex()
+                    .flex_col()
+                    .child(list),
+            )
+    };
+
+    root.child(entries_frame).into_any_element()
 }
 
 fn mode_pill(

@@ -1,5 +1,5 @@
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui::{
     div, prelude::*, Context, Entity, FocusHandle, Focusable, KeyDownEvent, Subscription, Window,
@@ -41,7 +41,7 @@ impl MacAuditApp {
         let s1 = cx.subscribe(&search_input, |this, _, ev: &TextInputEvent, cx| match ev {
             TextInputEvent::Changed(val) | TextInputEvent::Submitted(val) => {
                 match this.store.nav {
-                    NavItem::Explore => this.store.explore_search = val.clone(),
+                    NavItem::Explore => this.store.set_explore_search(val.clone()),
                     _ => this.store.section_search = val.clone(),
                 }
                 cx.notify();
@@ -68,18 +68,37 @@ impl MacAuditApp {
             TextInputEvent::Changed(_) => {}
         });
 
-        // Drive scan, live-file, and cleanup event queues at ~20Hz while alive.
-        cx.spawn(async move |entity, cx| loop {
-            cx.background_executor()
-                .timer(Duration::from_millis(50))
-                .await;
-            let keep_going = entity.update(cx, |this, cx| {
-                if this.store.drain_events() {
-                    cx.notify();
+        // Drive scan, live-file, search, correlation, and cleanup event queues.
+        // Streaming Progress/Finding bursts coalesce UI repaints to ~100ms while
+        // terminal and interactive events notify immediately.
+        cx.spawn(async move |entity, cx| {
+            let coalesce_interval = Duration::from_millis(100);
+            let mut dirty = false;
+            let mut last_notify = Instant::now()
+                .checked_sub(coalesce_interval)
+                .unwrap_or_else(Instant::now);
+
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(50))
+                    .await;
+                let keep_going = entity.update(cx, |this, cx| {
+                    let outcome = this.store.drain_events_detailed();
+                    if outcome.changed {
+                        dirty = true;
+                    }
+                    let now = Instant::now();
+                    if outcome.immediate
+                        || (dirty && now.duration_since(last_notify) >= coalesce_interval)
+                    {
+                        dirty = false;
+                        last_notify = now;
+                        cx.notify();
+                    }
+                });
+                if keep_going.is_err() {
+                    break;
                 }
-            });
-            if keep_going.is_err() {
-                break;
             }
         })
         .detach();
@@ -93,9 +112,8 @@ impl MacAuditApp {
         }
     }
 
-    pub fn select_nav(&mut self, nav: NavItem, cx: &mut Context<Self>) {
-        self.store.select_nav(nav.clone());
-        let (placeholder, value) = match nav {
+    pub fn sync_search_input(&mut self, cx: &mut Context<Self>) {
+        let (placeholder, value) = match &self.store.nav {
             NavItem::Explore => (
                 "Search folders & files (⌘F)",
                 self.store.explore_search.clone(),
@@ -106,6 +124,47 @@ impl MacAuditApp {
             inp.set_placeholder(placeholder, cx);
             inp.set_value(value, cx);
         });
+    }
+
+    pub fn select_nav(&mut self, nav: NavItem, cx: &mut Context<Self>) {
+        self.store.select_nav(nav.clone());
+        if nav == NavItem::Explore {
+            let current = self.store.explore_search.clone();
+            if current.trim().is_empty() {
+                self.store.set_explore_search(String::new());
+            } else if !self.store.explore_search_pending
+                && self.store.explore_search_dirs.is_empty()
+                && self.store.explore_search_files.is_empty()
+                && self.store.dir_tree.is_some()
+            {
+                self.store.set_explore_search(current);
+            }
+        }
+        self.sync_search_input(cx);
+        cx.notify();
+    }
+
+    pub fn navigate_explore(&mut self, path: PathBuf, record_back: bool, cx: &mut Context<Self>) {
+        self.store.navigate_explore(path, record_back);
+        self.sync_search_input(cx);
+        cx.notify();
+    }
+
+    pub fn explore_back(&mut self, cx: &mut Context<Self>) {
+        self.store.explore_back();
+        self.sync_search_input(cx);
+        cx.notify();
+    }
+
+    pub fn explore_up(&mut self, cx: &mut Context<Self>) {
+        self.store.explore_up();
+        self.sync_search_input(cx);
+        cx.notify();
+    }
+
+    pub fn show_fs_findings_under_roots(&mut self, roots: Vec<PathBuf>, cx: &mut Context<Self>) {
+        self.store.show_fs_findings_under_roots(roots);
+        self.sync_search_input(cx);
         cx.notify();
     }
 
@@ -137,8 +196,7 @@ impl MacAuditApp {
                 }
                 "[" => {
                     if self.store.nav == NavItem::Explore {
-                        self.store.explore_back();
-                        cx.notify();
+                        self.explore_back(cx);
                     }
                     cx.stop_propagation();
                     return;

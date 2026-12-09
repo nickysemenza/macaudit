@@ -895,7 +895,12 @@ const fn home_category(title: &'static str, rel: &'static str) -> DiskCategory {
 /// category because the brew section already accounts for `/opt/homebrew`.
 const DISK_CATEGORIES: &[DiskCategory] = &[
     home_category("Development", "~/dev"),
-    home_category("Agent worktrees", "~/.codex/worktrees"),
+    DiskCategory {
+        title: "Agent worktrees",
+        rel: "~/.codex/worktrees",
+        extra: &["~/.t3/worktrees", "~/.claude/worktrees"],
+        unreadable: Unreadable::FullDiskAccess,
+    },
     home_category("Developer caches", "~/.cache"),
     DiskCategory {
         title: "Package caches",
@@ -954,27 +959,33 @@ fn size_disk_categories(
         if cancelled() {
             return;
         }
-        let root = paths.expand(category.rel);
+        let mut covered_roots = Vec::new();
         let (mut bytes, mut files, mut dirs, mut errors) = (0u64, 0u64, 0u64, 0u64);
-        let mut covered = false;
         for rel in std::iter::once(&category.rel).chain(category.extra) {
-            if let Some(n) = find_node(trees, &paths.expand(rel)) {
-                covered = true;
+            let expanded = paths.expand(rel);
+            if let Some(n) = find_node(trees, &expanded) {
+                covered_roots.push(expanded);
                 bytes += n.alloc;
                 files += n.files;
                 dirs += n.dirs;
                 errors += n.errors;
             }
         }
-        if !covered {
+        if covered_roots.is_empty() {
             continue;
         }
+        let root = covered_roots
+            .first()
+            .cloned()
+            .unwrap_or_else(|| paths.expand(category.rel));
         let entries = files + dirs;
         let complete = errors == 0
-            && trees
-                .iter()
-                .filter(|tree| root.starts_with(&tree.root))
-                .all(|tree| tree.complete);
+            && covered_roots.iter().all(|covered_root| {
+                trees
+                    .iter()
+                    .filter(|tree| covered_root.starts_with(&tree.root))
+                    .all(|tree| tree.complete)
+            });
         let coverage = if complete {
             format!("Measured allocation: {files} unique files in {dirs} folders; APFS shared extents are not deduplicated.")
         } else {
@@ -987,6 +998,10 @@ fn size_disk_categories(
             )
         };
         let attention = errors > PARTIAL_ATTENTION_DIRS || errors.saturating_mul(100) > entries;
+        let roots_meta: Vec<String> = covered_roots
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect();
         let f = Finding::new(FindingKind::DiskCategory, category.rel, category.title)
             .path(root)
             .size(bytes)
@@ -994,7 +1009,7 @@ fn size_disk_categories(
             .severity(if attention { Severity::Attention } else { Severity::Info })
             .provenance("exact directory walk; symlinks skipped, hard links deduplicated, mount points not crossed")
             .coverage(coverage.clone())
-            .meta(json!({ "group": "Disk allocation", "category": category.title, "entries": entries, "files": files, "dirs": dirs, "errors": errors, "complete": complete, "coverage": coverage }));
+            .meta(json!({ "group": "Disk allocation", "category": category.title, "roots": roots_meta, "entries": entries, "files": files, "dirs": dirs, "errors": errors, "complete": complete, "coverage": coverage }));
         send(f);
     }
 }
@@ -3047,6 +3062,72 @@ mod tests {
                 .all(|f| f.title != "Applications" && f.title != "macOS"),
             "categories outside the walked roots are absent: {cats:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn agent_worktrees_category_aggregates_all_roots_and_handles_missing_primary() {
+        // Case 1: primary (`~/.codex/worktrees`) is absent; only `~/.t3/worktrees` exists.
+        let t3_only_home = tempfile::tempdir().unwrap();
+        let t3 = t3_only_home.path().join(".t3/worktrees");
+        fs::create_dir_all(&t3).unwrap();
+        fs::write(t3.join("a"), vec![0u8; 4096]).unwrap();
+
+        let (ctx, rx, _) = ctx_for(t3_only_home.path(), false, false, vec![]);
+        FsScanner.scan(ctx).await.unwrap();
+        let findings = drain(rx);
+        let cat = findings
+            .iter()
+            .find(|f| f.kind == FindingKind::DiskCategory && f.title == "Agent worktrees")
+            .expect("Agent worktrees present when only ~/.t3/worktrees exists");
+        assert_eq!(
+            cat.id,
+            FindingId::new(FindingKind::DiskCategory, "~/.codex/worktrees")
+        );
+        assert_eq!(cat.path.as_deref(), Some(t3.as_path()));
+        assert_eq!(cat.meta_strs("roots"), vec![t3.display().to_string()]);
+        assert_eq!(cat.meta["files"], 1);
+        assert_eq!(cat.meta["complete"], true);
+        assert_eq!(
+            cat.size_bytes,
+            Some(crate::scan::sizing::du_blocks(&t3, &|| false))
+        );
+
+        // Case 2: all three agent worktree roots exist and are summed together.
+        let all_home = tempfile::tempdir().unwrap();
+        let codex = all_home.path().join(".codex/worktrees");
+        let t3 = all_home.path().join(".t3/worktrees");
+        let claude = all_home.path().join(".claude/worktrees");
+        for (dir, size) in [(&codex, 4096), (&t3, 8192), (&claude, 4096)] {
+            fs::create_dir_all(dir).unwrap();
+            fs::write(dir.join("f"), vec![0u8; size]).unwrap();
+        }
+
+        let (ctx, rx, _) = ctx_for(all_home.path(), false, false, vec![]);
+        FsScanner.scan(ctx).await.unwrap();
+        let findings = drain(rx);
+        let cat = findings
+            .iter()
+            .find(|f| f.kind == FindingKind::DiskCategory && f.title == "Agent worktrees")
+            .expect("Agent worktrees present when all three roots exist");
+        assert_eq!(
+            cat.id,
+            FindingId::new(FindingKind::DiskCategory, "~/.codex/worktrees")
+        );
+        assert_eq!(cat.path.as_deref(), Some(codex.as_path()));
+        assert_eq!(
+            cat.meta_strs("roots"),
+            vec![
+                codex.display().to_string(),
+                t3.display().to_string(),
+                claude.display().to_string(),
+            ]
+        );
+        assert_eq!(cat.meta["files"], 3);
+        assert_eq!(cat.meta["complete"], true);
+        let expected = crate::scan::sizing::du_blocks(&codex, &|| false)
+            + crate::scan::sizing::du_blocks(&t3, &|| false)
+            + crate::scan::sizing::du_blocks(&claude, &|| false);
+        assert_eq!(cat.size_bytes, Some(expected));
     }
 
     #[tokio::test]
