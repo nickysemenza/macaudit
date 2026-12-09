@@ -14,10 +14,11 @@ pub fn render_overview(
     cx: &mut Context<MacAuditApp>,
 ) -> AnyElement {
     let store = &app.store;
-    let total_reclaimable = store.total_reclaimable_bytes();
-    let categories = store.storage_categories();
-    let breakdown = store.reclaimable_breakdown();
-    let recs = store.recommendations();
+    let ov = store.cached_overview();
+    let total_reclaimable = ov.total_reclaimable;
+    let categories = &ov.categories;
+    let breakdown = &ov.breakdown;
+    let recs = &ov.recommendations;
 
     let mut content = div()
         .id("overview-scroll")
@@ -90,7 +91,7 @@ pub fn render_overview(
                     .child("Resource Health →"),
             ),
     );
-    if let Some(disk) = store.disk_metric() {
+    if let Some(disk) = &ov.disk_metric {
         let mut segs: Vec<(String, u64, gpui::Hsla)> = categories
             .iter()
             .take(6)
@@ -191,7 +192,7 @@ pub fn render_overview(
         let mut cat_grid = div().flex().flex_wrap().gap_2();
         for (idx, cat) in categories.iter().take(8).enumerate() {
             let sec = cat.section;
-            let path = cat.path.clone();
+            let roots = cat.roots.clone();
             let rec = cat.reclaimable;
             let swatch = theme.palette(idx);
             cat_grid = cat_grid.child(
@@ -209,12 +210,11 @@ pub fn render_overview(
                     .flex_col()
                     .gap_1()
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        if let Some(p) = &path {
-                            this.store.show_fs_findings_under(p.clone());
+                        if !roots.is_empty() {
+                            this.show_fs_findings_under_roots(roots.clone(), cx);
                         } else {
                             this.select_nav(NavItem::Section(sec), cx);
                         }
-                        cx.notify();
                     }))
                     .child(
                         div()
@@ -301,7 +301,7 @@ pub fn render_overview(
             },
         ));
     } else {
-        for (idx, rec) in recs.into_iter().enumerate() {
+        for (idx, rec) in recs.iter().enumerate() {
             let sec = rec.section;
             let count = rec.finding_ids.len();
             let bytes = rec.bytes;
@@ -359,7 +359,7 @@ pub fn render_overview(
                                 div()
                                     .text_xs()
                                     .text_color(theme.text_muted)
-                                    .child(rec.detail),
+                                    .child(rec.detail.clone()),
                             ),
                     )
                     .child(

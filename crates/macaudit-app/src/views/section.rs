@@ -1,13 +1,11 @@
-use std::collections::{BTreeMap, BTreeSet};
-
-use gpui::{div, prelude::*, px, AnyElement, Context, SharedString};
-use macaudit::brewgraph::{Direction as BrewDirection, NodeKind};
-use macaudit::model::{group_key, Finding, FindingId, FindingKind, ScannerId, Severity};
+use gpui::{div, prelude::*, px, uniform_list, AnyElement, Context, SharedString};
+use macaudit::brewgraph::Direction as BrewDirection;
+use macaudit::model::{Finding, FindingKind, ScannerId, Severity};
 use macaudit::registry::{self, ViewKind};
 
 use crate::app::MacAuditApp;
 use crate::fmt;
-use crate::store::{BrewViewMode, SectionStatus, SortCol};
+use crate::store::{BrewDepRow, BrewViewMode, SectionListRow, SectionStatus, SortCol};
 use crate::theme::Theme;
 use crate::views::{badge, card, empty_state, kv_row, metric_bar, severity_badge};
 
@@ -27,12 +25,13 @@ pub fn render_section(
     let store = &app.store;
     let meta = registry::section(section);
     let status = store.status.get(&section);
-    let rows = store.visible_section_findings(section);
+    let visible_ids = store.cached_section_ids(section);
     let total_in_section = store.section_count(section);
     let reclaimable = store.section_reclaimable_bytes(section);
 
     let mut root = div()
         .size_full()
+        .min_h_0()
         .flex()
         .flex_col()
         .bg(theme.bg)
@@ -41,6 +40,7 @@ pub fn render_section(
     // Section header
     root = root.child(
         div()
+            .flex_shrink_0()
             .px_4()
             .py_3()
             .bg(theme.surface)
@@ -63,10 +63,10 @@ pub fn render_section(
                             .child(meta.title),
                     )
                     .child(badge(
-                        if rows.len() == total_in_section {
+                        if visible_ids.len() == total_in_section {
                             format!("{total_in_section} items")
                         } else {
-                            format!("{} of {total_in_section}", rows.len())
+                            format!("{} of {total_in_section}", visible_ids.len())
                         },
                         theme.text_muted,
                         theme.surface_alt,
@@ -138,45 +138,55 @@ pub fn render_section(
     );
 
     // Location filter banner (when clicked from Overview Storage Breakdown)
-    if section == ScannerId::Fs {
-        if let Some(loc) = &store.location_filter {
-            let loc_str = fmt::abbreviate_home(loc, store.home());
-            root = root.child(
-                div()
-                    .px_4()
-                    .py_2()
-                    .bg(theme.accent_bg)
-                    .border_b_1()
-                    .border_color(theme.border_subtle)
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .text_xs()
-                    .child(
-                        div()
-                            .text_color(theme.text)
-                            .child(format!("Filtered to location: {loc_str}")),
-                    )
-                    .child(
-                        div()
-                            .id("clear-loc-filter")
-                            .px_2()
-                            .py(px(2.0))
-                            .rounded(px(4.0))
-                            .bg(theme.surface)
-                            .text_color(theme.text)
-                            .cursor_pointer()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.store.location_filter = None;
-                                cx.notify();
-                            }))
-                            .child("Clear filter"),
-                    ),
-            );
-        }
+    if section == ScannerId::Fs && !store.location_filter.is_empty() {
+        let loc_str = store
+            .location_filter
+            .iter()
+            .map(|loc| fmt::abbreviate_home(loc, store.home()))
+            .collect::<Vec<_>>()
+            .join(", ");
+        root = root.child(
+            div()
+                .flex_shrink_0()
+                .px_4()
+                .py_2()
+                .bg(theme.accent_bg)
+                .border_b_1()
+                .border_color(theme.border_subtle)
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_3()
+                .text_xs()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_color(theme.text)
+                        .child(format!("Filtered to location: {loc_str}")),
+                )
+                .child(
+                    div()
+                        .id("clear-loc-filter")
+                        .flex_shrink_0()
+                        .px_2()
+                        .py(px(2.0))
+                        .rounded(px(4.0))
+                        .bg(theme.surface)
+                        .text_color(theme.text)
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.store.location_filter.clear();
+                            cx.notify();
+                        }))
+                        .child("Clear filter"),
+                ),
+        );
     }
 
-    if rows.is_empty() {
+    if visible_ids.is_empty() {
         let subtitle = match status {
             Some(SectionStatus::Scanning { msg, .. }) => {
                 if msg.is_empty() {
@@ -198,6 +208,7 @@ pub fn render_section(
 
     // Table header
     let header = div()
+        .flex_shrink_0()
         .px_4()
         .py_2()
         .bg(theme.surface_alt)
@@ -247,95 +258,119 @@ pub fn render_section(
             cx,
         )));
 
-    let mut scroll = div()
-        .id("section-scroll")
-        .flex_1()
-        .overflow_y_scroll()
-        .flex()
-        .flex_col();
-
     let grouped = meta.view == ViewKind::Tree
         || matches!(
             section,
             ScannerId::Fs | ScannerId::Docker | ScannerId::Runtimes
         );
+    let rows = store.cached_section_rows(section, grouped);
+    let row_count = rows.len();
+    let theme = *theme;
 
-    if grouped {
-        let mut groups: BTreeMap<String, Vec<&Finding>> = BTreeMap::new();
-        for f in rows {
-            groups.entry(group_key(f).to_string()).or_default().push(f);
-        }
-        let mut group_list: Vec<(String, u64, Vec<&Finding>)> = groups
-            .into_iter()
-            .map(|(k, v)| {
-                let sz: u64 = v.iter().filter_map(|f| f.size_bytes).sum();
-                (k, sz, v)
-            })
-            .collect();
-        group_list.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-
-        for (g_idx, (g_name, g_bytes, g_rows)) in group_list.into_iter().enumerate() {
-            let collapse_key = format!("{}:{g_name}", section.slug());
-            let collapsed = store.collapsed_groups.contains(&collapse_key);
-            let ck_click = collapse_key.clone();
-            scroll = scroll.child(
-                div()
-                    .id(SharedString::from(format!("sec-grp-{g_idx}")))
-                    .px_4()
-                    .h(px(30.0))
-                    .bg(theme.surface_alt)
-                    .border_b_1()
-                    .border_color(theme.border_subtle)
-                    .cursor_pointer()
-                    .hover(|s| s.bg(theme.surface_hover))
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .text_xs()
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if !this.store.collapsed_groups.remove(&ck_click) {
-                            this.store.collapsed_groups.insert(ck_click.clone());
-                        }
-                        cx.notify();
-                    }))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(theme.text)
-                            .child(if collapsed { "▸" } else { "▾" })
-                            .child(g_name)
-                            .child(
-                                div()
-                                    .text_color(theme.text_dim)
-                                    .font_weight(gpui::FontWeight::NORMAL)
-                                    .child(format!("({})", g_rows.len())),
-                            ),
-                    )
-                    .when(g_bytes > 0, |el| {
-                        el.child(
+    let list = uniform_list(
+        SharedString::from(format!("section-list-{}", section.slug())),
+        row_count,
+        cx.processor(move |this, range: std::ops::Range<usize>, _window, cx| {
+            let app: &MacAuditApp = this;
+            let map = app.store.findings.get(&section);
+            let mut items = Vec::with_capacity(range.len());
+            for ix in range {
+                let Some(row) = rows.get(ix) else {
+                    items.push(div().w_full().h(px(40.0)).into_any_element());
+                    continue;
+                };
+                match row {
+                    SectionListRow::GroupHeader {
+                        name,
+                        collapse_key,
+                        count,
+                        bytes,
+                        collapsed,
+                    } => {
+                        let ck_click = collapse_key.clone();
+                        let name = name.clone();
+                        let count = *count;
+                        let bytes = *bytes;
+                        let collapsed = *collapsed;
+                        items.push(
                             div()
-                                .text_color(theme.text_muted)
-                                .font_weight(gpui::FontWeight::MEDIUM)
-                                .child(fmt::bytes(g_bytes)),
-                        )
-                    }),
-            );
-            if !collapsed {
-                for f in g_rows {
-                    scroll = scroll.child(finding_row(app, f, theme, cx));
+                                .id(SharedString::from(format!("sec-grp-{ix}")))
+                                .w_full()
+                                .h(px(40.0))
+                                .px_4()
+                                .overflow_hidden()
+                                .bg(theme.surface_alt)
+                                .border_b_1()
+                                .border_color(theme.border_subtle)
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(theme.surface_hover))
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_3()
+                                .text_xs()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if !this.store.collapsed_groups.remove(&ck_click) {
+                                        this.store.collapsed_groups.insert(ck_click.clone());
+                                    }
+                                    cx.notify();
+                                }))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .overflow_hidden()
+                                        .flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(theme.text)
+                                        .child(div().flex_shrink_0().child(if collapsed {
+                                            "▸"
+                                        } else {
+                                            "▾"
+                                        }))
+                                        .child(
+                                            div().overflow_hidden().whitespace_nowrap().child(name),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .text_color(theme.text_dim)
+                                                .font_weight(gpui::FontWeight::NORMAL)
+                                                .whitespace_nowrap()
+                                                .child(format!("({count})")),
+                                        ),
+                                )
+                                .when(bytes > 0, |el| {
+                                    el.child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .text_color(theme.text_muted)
+                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                            .whitespace_nowrap()
+                                            .child(fmt::bytes(bytes)),
+                                    )
+                                })
+                                .into_any_element(),
+                        );
+                    }
+                    SectionListRow::Finding(fid) => {
+                        if let Some(f) = map.and_then(|m| m.get(fid)) {
+                            items.push(finding_row(app, f, &theme, cx));
+                        } else {
+                            items.push(div().w_full().h(px(40.0)).into_any_element());
+                        }
+                    }
                 }
             }
-        }
-    } else {
-        for f in rows {
-            scroll = scroll.child(finding_row(app, f, theme, cx));
-        }
-    }
+            items
+        }),
+    )
+    .flex_1()
+    .w_full();
 
-    root.child(header).child(scroll).into_any_element()
+    root.child(header).child(list).into_any_element()
 }
 
 fn finding_row(
@@ -349,11 +384,14 @@ fn finding_row(
     let selected = store.selected_finding == Some(id);
     let marked = store.marked.contains(&id);
     let has_remedy = !f.remedies.is_empty();
+    let theme = *theme;
 
     div()
         .id(SharedString::from(format!("f-row-{:x}", id.0)))
+        .w_full()
+        .h(px(40.0))
         .px_4()
-        .py_2()
+        .overflow_hidden()
         .border_b_1()
         .border_color(theme.border_subtle)
         .bg(if selected {
@@ -361,7 +399,7 @@ fn finding_row(
         } else {
             gpui::transparent_black()
         })
-        .hover(|s| {
+        .hover(move |s| {
             if selected {
                 s
             } else {
@@ -381,6 +419,7 @@ fn finding_row(
         .child(
             div()
                 .id(SharedString::from(format!("f-chk-{:x}", id.0)))
+                .flex_shrink_0()
                 .w(px(16.0))
                 .h(px(16.0))
                 .rounded(px(4.0))
@@ -418,9 +457,11 @@ fn finding_row(
         .child(
             div()
                 .flex_1()
+                .min_w_0()
                 .overflow_hidden()
                 .flex()
                 .flex_col()
+                .justify_center()
                 .gap(px(1.0))
                 .child(
                     div()
@@ -444,15 +485,19 @@ fn finding_row(
         .child(
             div()
                 .w(px(90.0))
+                .flex_shrink_0()
                 .flex()
                 .justify_end()
-                .child(severity_badge(f.severity, theme)),
+                .child(severity_badge(f.severity, &theme)),
         )
         // Last used
         .child(
             div()
                 .w(px(80.0))
+                .flex_shrink_0()
                 .text_right()
+                .overflow_hidden()
+                .whitespace_nowrap()
                 .text_color(theme.text_dim)
                 .child(fmt::age(f.last_used)),
         )
@@ -460,7 +505,10 @@ fn finding_row(
         .child(
             div()
                 .w(px(90.0))
+                .flex_shrink_0()
                 .text_right()
+                .overflow_hidden()
+                .whitespace_nowrap()
                 .font_weight(gpui::FontWeight::MEDIUM)
                 .text_color(if f.severity == Severity::Reclaimable {
                     theme.reclaimable
@@ -474,12 +522,11 @@ fn finding_row(
 
 fn render_brew_deps(app: &MacAuditApp, theme: &Theme, cx: &mut Context<MacAuditApp>) -> AnyElement {
     let store = &app.store;
-    let graph = &store.brew_graph;
     let dir = store.brew_dir;
-    let query = store.section_search.trim().to_ascii_lowercase();
 
     let mut root = div()
         .size_full()
+        .min_h_0()
         .flex()
         .flex_col()
         .bg(theme.bg)
@@ -488,6 +535,7 @@ fn render_brew_deps(app: &MacAuditApp, theme: &Theme, cx: &mut Context<MacAuditA
     // Header
     root = root.child(
         div()
+            .flex_shrink_0()
             .px_4()
             .py_3()
             .bg(theme.surface)
@@ -554,7 +602,7 @@ fn render_brew_deps(app: &MacAuditApp, theme: &Theme, cx: &mut Context<MacAuditA
             ),
     );
 
-    if graph.is_empty() {
+    if store.brew_graph.is_empty() {
         return root
             .child(empty_state(
                 "No Homebrew dependency graph",
@@ -564,197 +612,231 @@ fn render_brew_deps(app: &MacAuditApp, theme: &Theme, cx: &mut Context<MacAuditA
             .into_any_element();
     }
 
-    let mut node_ids: Vec<String> = graph
-        .nodes()
-        .filter(|n| !n.stub)
-        .filter(|n| {
-            query.is_empty()
-                || n.name.to_ascii_lowercase().contains(&query)
-                || n.id.to_ascii_lowercase().contains(&query)
-        })
-        .map(|n| n.id.clone())
-        .collect();
-    node_ids.sort_by(|a, b| {
-        let sa = graph.get(a).and_then(|n| n.size_bytes).unwrap_or(0);
-        let sb = graph.get(b).and_then(|n| n.size_bytes).unwrap_or(0);
-        sb.cmp(&sa).then_with(|| a.cmp(b))
-    });
-
-    let find_brew_finding = |node_id: &str, kind: NodeKind| -> Option<FindingId> {
-        let brew_map = store.findings.get(&ScannerId::Brew)?;
-        let expected_kind = match kind {
-            NodeKind::Formula => FindingKind::BrewFormula,
-            NodeKind::Cask => FindingKind::BrewCask,
+    let dep_rows = store.cached_brew_dep_rows();
+    if dep_rows.is_empty() {
+        let subtitle = if !store.section_search.trim().is_empty() {
+            format!("No formulae match \"{}\".", store.section_search)
+        } else {
+            "No Homebrew packages found.".into()
         };
-        let short = node_id.strip_prefix("cask:").unwrap_or(node_id);
-        let direct = FindingId::new(expected_kind, short);
-        if brew_map.contains_key(&direct) {
-            return Some(direct);
-        }
-        brew_map
-            .values()
-            .find(|f| {
-                f.kind == expected_kind
-                    && (f.title == short
-                        || f.meta_str("full_name") == Some(node_id)
-                        || f.meta_str("token") == Some(short))
-            })
-            .map(|f| f.id)
-    };
-
-    let mut scroll = div()
-        .id("brew-deps-scroll")
-        .flex_1()
-        .overflow_y_scroll()
-        .flex()
-        .flex_col();
-
-    for (idx, node_id) in node_ids.into_iter().enumerate() {
-        let Some(node) = graph.get(&node_id) else {
-            continue;
-        };
-        let expanded = store.brew_expanded.contains(&node_id);
-        let edges = match dir {
-            BrewDirection::Forward => graph.direct_deps(&node_id),
-            BrewDirection::Reverse => graph.direct_dependents(&node_id),
-        };
-        let preview = graph.removal_preview(&BTreeSet::from([node_id.clone()]));
-        let fid = find_brew_finding(&node_id, node.kind);
-        let selected = fid.is_some() && store.selected_finding == fid;
-        let id_toggle = node_id.clone();
-
-        scroll = scroll.child(
-            div()
-                .id(SharedString::from(format!("brew-node-{idx}")))
-                .px_4()
-                .py_2()
-                .border_b_1()
-                .border_color(theme.border_subtle)
-                .bg(if selected {
-                    theme.surface_selected
-                } else {
-                    gpui::transparent_black()
-                })
-                .hover(|s| {
-                    if selected {
-                        s
-                    } else {
-                        s.bg(theme.surface_hover)
-                    }
-                })
-                .cursor_pointer()
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap_3()
-                .text_xs()
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    if let Some(id) = fid {
-                        this.store.selected_finding = Some(id);
-                    }
-                    if !this.store.brew_expanded.remove(&id_toggle) {
-                        this.store.brew_expanded.insert(id_toggle.clone());
-                    }
-                    cx.notify();
-                }))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .child(div().w(px(14.0)).text_color(theme.text_dim).child(
-                            if edges.is_empty() {
-                                "·"
-                            } else if expanded {
-                                "▾"
-                            } else {
-                                "▸"
-                            },
-                        ))
-                        .child(
-                            div()
-                                .text_color(theme.text)
-                                .font_weight(gpui::FontWeight::MEDIUM)
-                                .child(node.name.clone()),
-                        )
-                        .when(node.installed_on_request == Some(true), |el| {
-                            el.child(badge("explicit", theme.accent, theme.accent_bg))
-                        })
-                        .when(!edges.is_empty(), |el| {
-                            el.child(badge(
-                                format!(
-                                    "{} {}",
-                                    edges.len(),
-                                    if dir == BrewDirection::Forward {
-                                        "deps"
-                                    } else {
-                                        "rdeps"
-                                    }
-                                ),
-                                theme.text_muted,
-                                theme.surface_alt,
-                            ))
-                        })
-                        .when(!preview.newly_orphaned.is_empty(), |el| {
-                            el.child(badge(
-                                format!("orphans +{}", preview.newly_orphaned.len()),
-                                theme.reclaimable,
-                                theme.reclaimable_bg,
-                            ))
-                        }),
-                )
-                .child(
-                    div()
-                        .text_color(theme.text_muted)
-                        .child(fmt::opt_bytes(node.size_bytes)),
-                ),
-        );
-
-        if expanded && !edges.is_empty() {
-            for (c_idx, edge) in edges.iter().enumerate() {
-                let edge_node = graph.get(edge);
-                let edge_fid = edge_node.and_then(|en| find_brew_finding(edge, en.kind));
-                let edge_sz = edge_node.and_then(|n| n.size_bytes);
-                let edge_label = edge_node
-                    .map(|n| n.name.clone())
-                    .unwrap_or_else(|| edge.clone());
-                scroll = scroll.child(
-                    div()
-                        .id(SharedString::from(format!("brew-edge-{idx}-{c_idx}")))
-                        .pl(px(42.0))
-                        .pr_4()
-                        .py_1()
-                        .bg(theme.surface)
-                        .border_b_1()
-                        .border_color(theme.border_subtle)
-                        .hover(|s| s.bg(theme.surface_hover))
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .text_xs()
-                        .when_some(edge_fid, |el, eid| {
-                            el.cursor_pointer()
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.store.selected_finding = Some(eid);
-                                    cx.notify();
-                                }))
-                        })
-                        .child(
-                            div()
-                                .text_color(theme.text_muted)
-                                .child(format!("↳ {edge_label}")),
-                        )
-                        .child(
-                            div()
-                                .text_color(theme.text_dim)
-                                .child(fmt::opt_bytes(edge_sz)),
-                        ),
-                );
-            }
-        }
+        return root
+            .child(empty_state("No matching formulae", subtitle, theme))
+            .into_any_element();
     }
 
-    root.child(scroll).into_any_element()
+    let row_count = dep_rows.len();
+    let theme = *theme;
+
+    let list = uniform_list(
+        "brew-deps-list",
+        row_count,
+        cx.processor(move |this, range: std::ops::Range<usize>, _window, cx| {
+            let app: &MacAuditApp = this;
+            let dir = app.store.brew_dir;
+            let selected_finding = app.store.selected_finding;
+            let mut items = Vec::with_capacity(range.len());
+            for ix in range {
+                let Some(row) = dep_rows.get(ix) else {
+                    items.push(div().w_full().h(px(34.0)).into_any_element());
+                    continue;
+                };
+                match row {
+                    BrewDepRow::Node {
+                        node_id,
+                        name,
+                        explicit,
+                        edge_count,
+                        orphan_count,
+                        size_bytes,
+                        expanded,
+                        finding_id,
+                    } => {
+                        let fid = *finding_id;
+                        let selected = fid.is_some() && selected_finding == fid;
+                        let id_toggle = node_id.clone();
+                        let name = name.clone();
+                        let explicit = *explicit;
+                        let edge_count = *edge_count;
+                        let orphan_count = *orphan_count;
+                        let size_bytes = *size_bytes;
+                        let expanded = *expanded;
+                        items.push(
+                            div()
+                                .id(SharedString::from(format!("brew-dep-row-{ix}")))
+                                .w_full()
+                                .h(px(34.0))
+                                .px_4()
+                                .overflow_hidden()
+                                .border_b_1()
+                                .border_color(theme.border_subtle)
+                                .bg(if selected {
+                                    theme.surface_selected
+                                } else {
+                                    gpui::transparent_black()
+                                })
+                                .hover(move |s| {
+                                    if selected {
+                                        s
+                                    } else {
+                                        s.bg(theme.surface_hover)
+                                    }
+                                })
+                                .cursor_pointer()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_3()
+                                .text_xs()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if let Some(id) = fid {
+                                        this.store.selected_finding = Some(id);
+                                    }
+                                    if !this.store.brew_expanded.remove(&id_toggle) {
+                                        this.store.brew_expanded.insert(id_toggle.clone());
+                                    }
+                                    cx.notify();
+                                }))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .overflow_hidden()
+                                        .flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .w(px(14.0))
+                                                .flex_shrink_0()
+                                                .text_color(theme.text_dim)
+                                                .child(if edge_count == 0 {
+                                                    "·"
+                                                } else if expanded {
+                                                    "▾"
+                                                } else {
+                                                    "▸"
+                                                }),
+                                        )
+                                        .child(
+                                            div()
+                                                .overflow_hidden()
+                                                .whitespace_nowrap()
+                                                .text_color(theme.text)
+                                                .font_weight(gpui::FontWeight::MEDIUM)
+                                                .child(name),
+                                        )
+                                        .when(explicit, |el| {
+                                            el.child(div().flex_shrink_0().child(badge(
+                                                "explicit",
+                                                theme.accent,
+                                                theme.accent_bg,
+                                            )))
+                                        })
+                                        .when(edge_count > 0, |el| {
+                                            el.child(div().flex_shrink_0().child(badge(
+                                                format!(
+                                                    "{} {}",
+                                                    edge_count,
+                                                    if dir == BrewDirection::Forward {
+                                                        "deps"
+                                                    } else {
+                                                        "rdeps"
+                                                    }
+                                                ),
+                                                theme.text_muted,
+                                                theme.surface_alt,
+                                            )))
+                                        })
+                                        .when(orphan_count > 0, |el| {
+                                            el.child(div().flex_shrink_0().child(badge(
+                                                format!("orphans +{orphan_count}"),
+                                                theme.reclaimable,
+                                                theme.reclaimable_bg,
+                                            )))
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .whitespace_nowrap()
+                                        .text_color(theme.text_muted)
+                                        .child(fmt::opt_bytes(size_bytes)),
+                                )
+                                .into_any_element(),
+                        );
+                    }
+                    BrewDepRow::Edge {
+                        label,
+                        size_bytes,
+                        finding_id,
+                    } => {
+                        let edge_fid = *finding_id;
+                        let selected = edge_fid.is_some() && selected_finding == edge_fid;
+                        let label = label.clone();
+                        let size_bytes = *size_bytes;
+                        items.push(
+                            div()
+                                .id(SharedString::from(format!("brew-dep-row-{ix}")))
+                                .w_full()
+                                .h(px(34.0))
+                                .pl(px(42.0))
+                                .pr_4()
+                                .overflow_hidden()
+                                .bg(if selected {
+                                    theme.surface_selected
+                                } else {
+                                    theme.surface
+                                })
+                                .border_b_1()
+                                .border_color(theme.border_subtle)
+                                .hover(move |s| {
+                                    if selected {
+                                        s
+                                    } else {
+                                        s.bg(theme.surface_hover)
+                                    }
+                                })
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_3()
+                                .text_xs()
+                                .when_some(edge_fid, |el, eid| {
+                                    el.cursor_pointer().on_click(cx.listener(
+                                        move |this, _, _, cx| {
+                                            this.store.selected_finding = Some(eid);
+                                            cx.notify();
+                                        },
+                                    ))
+                                })
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .text_color(theme.text_muted)
+                                        .child(format!("↳ {label}")),
+                                )
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .whitespace_nowrap()
+                                        .text_color(theme.text_dim)
+                                        .child(fmt::opt_bytes(size_bytes)),
+                                )
+                                .into_any_element(),
+                        );
+                    }
+                }
+            }
+            items
+        }),
+    )
+    .flex_1()
+    .w_full();
+
+    root.child(list).into_any_element()
 }
 
 fn render_resource_health(

@@ -77,7 +77,7 @@ fn basename_of(path: &Path) -> String {
 /// `<repo>/.git/worktrees/*/gitdir` → checkout directories, skipping any
 /// whose checkout no longer exists (a worktree removed with `git worktree
 /// remove --force` outside macaudit's view, or one never fully cleaned up).
-fn linked_worktrees(root: &Path) -> Vec<PathBuf> {
+pub(crate) fn linked_worktrees(root: &Path) -> Vec<PathBuf> {
     let worktrees_dir = root.join(".git/worktrees");
     let Ok(dir_listing) = listing::list(&worktrees_dir) else {
         return Vec::new();
@@ -98,7 +98,33 @@ fn linked_worktrees(root: &Path) -> Vec<PathBuf> {
             out.push(checkout);
         }
     }
+    out.sort();
+    out.dedup();
     out
+}
+
+/// Normalize `.` and `..` segments lexically without hitting the filesystem
+/// (preserving symlinks so paths stay aligned with `paths.home` / `tree.root`).
+fn normalize_lexical(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut normalized = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if matches!(
+                    normalized.components().next_back(),
+                    Some(Component::Normal(_))
+                ) {
+                    normalized.pop();
+                } else if !normalized.is_absolute() {
+                    normalized.push(comp);
+                }
+            }
+            other => normalized.push(other),
+        }
+    }
+    normalized
 }
 
 /// Parse a worktree's `gitdir` file content into its checkout directory: the
@@ -116,6 +142,7 @@ fn checkout_from_gitdir(content: &str, admin_dir: &Path) -> Option<PathBuf> {
     if git_path.is_relative() {
         git_path = admin_dir.join(git_path);
     }
+    let git_path = normalize_lexical(&git_path);
     let checkout = if git_path.file_name().is_some_and(|n| n == ".git") {
         git_path.parent()?.to_path_buf()
     } else {
@@ -282,13 +309,11 @@ mod tests {
     fn checkout_from_gitdir_resolves_a_relative_path_against_the_admin_dir() {
         let admin = Path::new("/Users/dev/proj/.git/worktrees/feature-x");
         let got = checkout_from_gitdir("../../../../proj-worktrees/feature-x/.git", admin);
-        // Not canonicalised (no filesystem access in a pure parser) — just
-        // joined onto the admin dir, same as the non-relative case's input.
+        // Lexically normalized (no filesystem access) so `..` segments collapse
+        // cleanly for prefix checks and DirTree lookups.
         assert_eq!(
             got,
-            Some(PathBuf::from(
-                "/Users/dev/proj/.git/worktrees/feature-x/../../../../proj-worktrees/feature-x"
-            ))
+            Some(PathBuf::from("/Users/dev/proj-worktrees/feature-x"))
         );
     }
 

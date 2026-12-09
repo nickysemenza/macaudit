@@ -77,6 +77,23 @@ fn detail(_: &Finding, m: &mut MetaView<'_>, _ctx: &DetailCtx) -> Vec<Field> {
     m.skip("ahead");
     m.skip("behind");
     out.extend(kv_u64(m, "stash_count", "Stashes"));
+    let worktrees = m.list("worktrees").unwrap_or_default();
+    let worktree_count = m
+        .u64("worktree_count")
+        .or_else(|| (!worktrees.is_empty()).then_some(worktrees.len() as u64));
+    if let Some(n) = worktree_count.filter(|n| *n > 0) {
+        out.push(kv("Worktrees", n.to_string()));
+    }
+    if !worktrees.is_empty() {
+        out.push(Field::Blank);
+        out.push(Field::Header("Linked worktrees"));
+        for w in &worktrees {
+            out.push(Field::Text(format!(
+                "  {}",
+                fmt::abbrev_home(std::path::Path::new(w))
+            )));
+        }
+    }
     m.skip("size_cached");
     out
 }
@@ -110,3 +127,45 @@ pub static PRESENTER: SectionPresenter = SectionPresenter {
     default_sort: SortSpec::col(ColumnId::Size, SortDir::Desc),
     detail,
 };
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::FindingKind;
+
+    #[test]
+    fn detail_formats_linked_worktrees_without_raw_meta_leak() {
+        let finding = Finding::new(FindingKind::GitRepo, "/Users/dev/dev/macaudit", "macaudit")
+            .meta(serde_json::json!({
+                "branch": "main",
+                "dirty": false,
+                "ahead": 0,
+                "behind": 0,
+                "has_upstream": true,
+                "stash_count": 0,
+                "worktree_count": 2,
+                "worktrees": [
+                    "/Users/dev/.codex/worktrees/wt-a",
+                    "/Users/dev/.t3/worktrees/macaudit/wt-b",
+                ],
+            }));
+        let mut view = MetaView::new(&finding.meta);
+        let footprints = BTreeMap::new();
+        let fields = detail(
+            &finding,
+            &mut view,
+            &DetailCtx {
+                footprints: &footprints,
+            },
+        );
+        assert!(
+            view.remaining().is_empty(),
+            "all worktree meta keys should be consumed: {:?}",
+            view.remaining()
+        );
+        assert!(fields.contains(&kv("Worktrees", "2")));
+        assert!(fields.contains(&Field::Header("Linked worktrees")));
+        assert!(fields.contains(&Field::Text("  ~/.codex/worktrees/wt-a".to_string())));
+        assert!(fields.contains(&Field::Text("  ~/.t3/worktrees/macaudit/wt-b".to_string())));
+    }
+}
