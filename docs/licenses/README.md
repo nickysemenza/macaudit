@@ -42,42 +42,30 @@ copyright notices are in that original upstream file, not a `LICENSE` file.
 
 ## Provenance and scope
 
-All 24 selected `.crate` archive SHA-256 values were checked against `Cargo.lock`.
-For the 22 crates with `.cargo_vcs_info.json`, the upstream `Cargo.toml` at the
-recorded SHA was compared byte-for-byte with the packaged `Cargo.toml.orig`.
-The legacy `anes` VCS file has no package path; its matching manifest is in
-`anes/Cargo.toml`. `rustls-platform-verifier-android@0.2.0` now publishes
-`.cargo_vcs_info.json`; its packaged manifest matches upstream, and its
-license files are byte-identical to the texts preserved for 0.1.1.
+Every selected `.crate` archive SHA-256 in `manifest.json` is checked against
+`Cargo.lock` by `cargo devtools third-party-notices`. Packages that publish
+`.cargo_vcs_info.json` are pinned to their recorded commit SHA; legacy crates
+without `.cargo_vcs_info.json` (`winapi-*-pc-windows-gnu@0.4.0`, `block@0.1.6`,
+`leak@0.1.2`, `leaky-cow@0.1.1`, `mac@0.1.1`, `malloc_buf@0.0.6`) are matched
+to their corresponding upstream commits in `manifest.json`.
 
-Two archives omit `.cargo_vcs_info.json`:
-
-- Both `winapi-*-pc-windows-gnu@0.4.0` archives match upstream commit
-  `9497609ef44cc9bcd16cd2411c0ee6ccaf5483aa`: all 1,390 i686 and 1,419 x86_64
-  original package files, including import libraries, match Git blob hashes.
-  Generated `Cargo.toml` and Cargo cache bookkeeping are excluded; the packaged
-  `Cargo.toml.orig` is compared with upstream `Cargo.toml`.
-
-These are verified source-content matches, not assertions that these commits
-were the actual publishing commits. Publishing SHAs cannot be recovered from
-the two archives themselves.
-
-The eight `uniffi*` registry crates at 0.32.2 share one upstream revision and
-license. JNI and WezTerm family files are reused only where the originals are
-byte-identical across their distinct recorded revisions. License/notice files
-are copied without adding copyright holders, dates, headers, or substituted
-license templates. Provenance lives in the manifest, not inside those files.
+Shared family files (`jni*`, `wezterm`, `lyon*`, `rust-ctor`, `pathfinder`,
+`profiling`, `stacksafe`) are reused only where the upstream texts are
+byte-identical across their recorded revisions. License/notice files are copied
+verbatim without adding copyright holders, dates, headers, or substituted
+license templates. Provenance lives in `manifest.json`, not inside those files.
 
 ## Unverifiable full-text cases
 
 `objc2@0.6.5`, `objc2-encode@4.1.0`, and `objc2-foundation@0.3.2` each declare
-MIT. At their exact recorded revisions the repository's `LICENSE.md` explains
-that licensing and discusses Apple SDK-derived code, but supplies neither the
-MIT terms nor a project copyright notice. The original notice is identical at
-all three revisions and is preserved in `objc2/LICENSE.md`; the entries are
-explicitly marked `notice-only`. No historical project's attribution or generic
-MIT template is substituted. The upstream Apple SDK discussion is preserved,
-not interpreted as an independent permission grant.
+MIT; at their pinned revisions `LICENSE.md` explains licensing and Apple
+SDK-derived code without including full MIT terms or a copyright notice.
+Likewise, `block@0.1.6`, `dwrote@0.11.5`, `leak@0.1.2`, `leaky-cow@0.1.1`, and
+`mac@0.1.1` omit standalone `LICENSE` files in their upstream repositories, so
+their upstream `README.md` notices are preserved verbatim. All of these entries
+are explicitly marked `notice-only` in `manifest.json` and emit a visible
+limitation notice in `THIRD-PARTY-NOTICES.txt`. No generic license template or
+invented attribution is substituted.
 
 ## Updating
 

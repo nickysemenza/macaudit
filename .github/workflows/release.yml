@@ -45,14 +45,13 @@ jobs:
         with:
           targets: aarch64-apple-darwin
       - uses: Swatinem/rust-cache@v2
-      - run: brew install xcodegen
 
       # The tag names the version (package.sh stamps it into the CLI and the
       # app). A main build (called from ci.yml) is the full describe,
       # 0.1.3-5-gabc1234; a manual run packages under the nearest tag on the
       # ref. The `-*` exclude keeps the per-merge release tags out of both, so
       # versions count from the last real vX.Y.Z tag instead of chaining onto
-      # the previous merge (build.rs and embed-git-version.sh do the same).
+      # the previous merge (build.rs does the same).
       # `publish` is false for a manual run, and for a main commit that is
       # exactly a release tag, whose own tag push publishes it.
       - name: Compute version

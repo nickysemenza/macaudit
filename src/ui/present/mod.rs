@@ -313,7 +313,8 @@ impl<'a> MetaView<'a> {
     }
     /// Keys the section's detail fn did not consume, in key order.
     pub fn remaining(&self) -> Vec<(&'a str, &'a Value)> {
-        self.value
+        let mut out: Vec<_> = self
+            .value
             .as_object()
             .map(|m| {
                 m.iter()
@@ -321,7 +322,9 @@ impl<'a> MetaView<'a> {
                     .map(|(k, v)| (k.as_str(), v))
                     .collect()
             })
-            .unwrap_or_default()
+            .unwrap_or_default();
+        out.sort_by_key(|(k, _)| *k);
+        out
     }
 }
 

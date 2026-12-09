@@ -172,32 +172,26 @@ Build, CI and packaging helpers use Rust (`cargo devtools`), not Python.
 Dependency verification and third-party license collection are development-only;
 the helper is not included in the shipping app or CLI.
 
-### MacAudit.app (SwiftUI)
+### MacAudit.app (GPUI)
 
-The same engine, as a native macOS app. The Rust engine is linked in-process
-through [UniFFI](https://mozilla.github.io/uniffi-rs/) (`crates/macaudit-ffi`);
-`swift/MacAuditKit` wraps the generated bindings and `apps/MacAudit` is the
-app. Requires Xcode 26+ (the app icon is an Icon Composer document,
-`apps/MacAudit/Resources/AppIcon.icon`, which older `actool`s can't compile)
-and [xcodegen](https://github.com/yonaskolb/XcodeGen).
+The same engine, as a pure-Rust native macOS desktop app built with
+[GPUI](https://gpui.rs/) (`crates/macaudit-app`). No Xcode project, XcodeGen,
+or FFI bridge is required; `crates/macaudit-app` links `macaudit` directly in
+process.
 
 ```sh
-scripts/run-app.sh                        # all of the below, then launches the signed app (--release, --fake, --no-open, --no-ffi)
+scripts/run-app.sh                        # build MacAudit.app and open it (--release, --fake, --no-open)
 ```
 
-Or step by step:
+Or run directly with Cargo:
 
 ```sh
-scripts/build-ffi.sh                      # engine .a → xcframework + Swift bindings (debug; --release, --universal)
-xcodegen generate --spec apps/MacAudit/project.yml
-open apps/MacAudit/MacAudit.xcodeproj     # or: xcodebuild -project … -scheme MacAudit build
+cargo run -p macaudit-app -- --fake       # synthetic data, no disk changes
+cargo run -p macaudit-app -- --root ~/dev # open Explore rooted at ~/dev
 ```
 
-Re-run `build-ffi.sh` after any Rust change: the generated Swift and the
-static library carry matching checksums and are always rebuilt together
-(both are gitignored). `MACAUDIT_FAKE=1` in the scheme's environment (or the
-"Use fake data" toggle in Settings on debug builds) runs the app on the
-synthetic `--fake` findings; `MACAUDIT_HOME` works as for the CLI.
+`MACAUDIT_FAKE=1` (or `--fake`) runs the app on synthetic findings;
+`MACAUDIT_HOME` (or `--home`) works as for the CLI.
 
 The app is not sandboxed — it scans `~`, runs `brew`/`docker`/`xcrun` and
 moves files to the Trash, none of which the App Sandbox allows. It does run
@@ -486,14 +480,12 @@ git tag v0.1.0 && git push --tags
 ```
 
 That's it — there is no version to bump. The tag is the only version
-source: `version` in `Cargo.toml` and `MARKETING_VERSION` in
-`apps/MacAudit/project.yml` are `0.0.0` floors that
-[build.rs](build.rs) and
-[scripts/embed-git-version.sh](scripts/embed-git-version.sh) raise to the
-nearest git tag at build time (a dev build of the CLI reports the full
+source: `version` in `Cargo.toml` is a `0.0.0` floor that
+[build.rs](build.rs) and `crates/macaudit-app/build.rs` raise to the
+nearest git tag at build time (a dev build reports the full
 `git describe`, e.g. `0.1.1-3-gabc1234-dirty`), and `scripts/package.sh`
-passes the release version explicitly to both, then checks that the built
-CLI and app report it.
+passes the release version explicitly to Cargo and `Info.plist`, then
+checks that both the built CLI and app report it.
 
 [release.yml](.github/workflows/release.yml) builds the CLI and the app for
 arm64, signs both with the Developer ID certificate, notarizes them, staples

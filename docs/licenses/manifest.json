@@ -27,6 +27,141 @@
         "The legacy .cargo_vcs_info.json has no path_in_vcs; anes/Cargo.toml at its recorded SHA matches Cargo.toml.orig byte-for-byte. The upstream MIT file has no copyright line; none was invented."
       ]
     },
+    "block@0.1.6": {
+      "name": "block",
+      "version": "0.1.6",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "crate_sha256": "0d8c1fef690941d3e7788d328517591fecc684c084084702d6ff1641e993699a",
+      "license": "MIT",
+      "preserved_license": "MIT",
+      "license_files": [
+        "docs/licenses/rust-block/README.md"
+      ],
+      "license_text_status": "notice-only",
+      "repository": "https://github.com/SSheldon/rust-block",
+      "revision": "47178790cfc9d4a8b092051d8b413b78bd31254a",
+      "path_in_vcs": "",
+      "notes": [
+        "Upstream repository omits a standalone LICENSE file; README.md notice is preserved verbatim."
+      ]
+    },
+    "convert_case@0.4.0": {
+      "name": "convert_case",
+      "version": "0.4.0",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "crate_sha256": "6245d59a3e82a7fc217c5828a6692dbc6dfb63a0c8c90495621f7b9d79704a0e",
+      "license": "MIT",
+      "preserved_license": "MIT",
+      "license_files": [
+        "docs/licenses/convert-case/LICENSE"
+      ],
+      "license_text_status": "complete",
+      "repository": "https://github.com/rutrum/convert-case",
+      "revision": "300d9eef9e8c970e15f324afbc3df8b6a4ebbf71",
+      "path_in_vcs": "",
+      "notes": [
+        "Upstream added standalone LICENSE file at commit 637e1aec1717e3a4af07dff1c1dec7a4eb971b2a without changing the declared license."
+      ]
+    },
+    "dtor-proc-macro@0.0.5": {
+      "name": "dtor-proc-macro",
+      "version": "0.0.5",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "crate_sha256": "7454e41ff9012c00d53cf7f475c5e3afa3b91b7c90568495495e8d9bf47a1055",
+      "license": "Apache-2.0 OR MIT",
+      "preserved_license": "Apache-2.0 OR MIT",
+      "license_files": [
+        "docs/licenses/rust-ctor/LICENSE-APACHE",
+        "docs/licenses/rust-ctor/LICENSE-MIT"
+      ],
+      "license_text_status": "complete",
+      "repository": "https://github.com/mmastrac/rust-ctor",
+      "revision": "b05136ac964049a1ee29de763d0b119c42258567",
+      "path_in_vcs": "dtor-proc-macro",
+      "verification": {
+        "method": "cargo-vcs-info",
+        "revision": "b05136ac964049a1ee29de763d0b119c42258567",
+        "path_in_vcs": "dtor-proc-macro"
+      }
+    },
+    "dtor@0.0.6": {
+      "name": "dtor",
+      "version": "0.0.6",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "crate_sha256": "97cbdf2ad6846025e8e25df05171abfb30e3ababa12ee0a0e44b9bbe570633a8",
+      "license": "Apache-2.0 OR MIT",
+      "preserved_license": "Apache-2.0 OR MIT",
+      "license_files": [
+        "docs/licenses/rust-ctor/LICENSE-APACHE",
+        "docs/licenses/rust-ctor/LICENSE-MIT"
+      ],
+      "license_text_status": "complete",
+      "repository": "https://github.com/mmastrac/rust-ctor",
+      "revision": "e8c8b4a82de72311a5257db0502ced728081e745",
+      "path_in_vcs": "dtor",
+      "verification": {
+        "method": "cargo-vcs-info",
+        "revision": "e8c8b4a82de72311a5257db0502ced728081e745",
+        "path_in_vcs": "dtor"
+      }
+    },
+    "dwrote@0.11.5": {
+      "name": "dwrote",
+      "version": "0.11.5",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "crate_sha256": "9e1b35532432acc8b19ceed096e35dfa088d3ea037fe4f3c085f1f97f33b4d02",
+      "license": "MPL-2.0",
+      "preserved_license": "MPL-2.0",
+      "license_files": [
+        "docs/licenses/dwrote-rs/README.md"
+      ],
+      "license_text_status": "notice-only",
+      "repository": "https://github.com/servo/dwrote-rs",
+      "revision": "5bbe910f7156213cdbaca4e1addfe85ea8b421ef",
+      "path_in_vcs": "",
+      "notes": [
+        "Upstream repository omits a standalone LICENSE file; README.md notice is preserved verbatim."
+      ]
+    },
+    "gloo-timers@0.3.0": {
+      "name": "gloo-timers",
+      "version": "0.3.0",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "crate_sha256": "bbb143cf96099802033e0d4f4963b19fd2e0b728bcf076cd9cf7f6634f092994",
+      "license": "MIT OR Apache-2.0",
+      "preserved_license": "MIT OR Apache-2.0",
+      "license_files": [
+        "docs/licenses/gloo/LICENSE-APACHE",
+        "docs/licenses/gloo/LICENSE-MIT"
+      ],
+      "license_text_status": "complete",
+      "repository": "https://github.com/rustwasm/gloo",
+      "revision": "f3bb1d1a1c33dbcccaf26446aca7d0cea8e9d574",
+      "path_in_vcs": "crates/timers",
+      "verification": {
+        "method": "cargo-vcs-info",
+        "revision": "f3bb1d1a1c33dbcccaf26446aca7d0cea8e9d574",
+        "path_in_vcs": "crates/timers"
+      }
+    },
+    "hexf-parse@0.2.1": {
+      "name": "hexf-parse",
+      "version": "0.2.1",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "crate_sha256": "dfa686283ad6dd069f105e5ab091b04c62850d3e4cf5d67debad1933f55023df",
+      "license": "CC0-1.0",
+      "preserved_license": "CC0-1.0",
+      "license_files": [
+        "docs/licenses/hexf/LICENSE"
+      ],
+      "license_text_status": "complete",
+      "repository": "https://github.com/lifthrasiir/hexf",
+      "revision": "4225763d744183d720f575ae96d04161b4d08ea0",
+      "path_in_vcs": "",
+      "notes": [
+        "Upstream added standalone LICENSE file at commit 0e69bc4f63895feb51e9b738a8a2d4ec9398957b without changing the declared license."
+      ]
+    },
     "jni-macros@0.22.4": {
       "name": "jni-macros",
       "version": "0.22.4",
@@ -94,6 +229,206 @@
         "path_in_vcs": "crates/jni",
         "manifest_sha256": "420d0c6c04c3579946386ceea541bf5dd5f564b6b190e76568cce83bad0b9db3",
         "manifest_matches_upstream": true
+      }
+    },
+    "leak@0.1.2": {
+      "name": "leak",
+      "version": "0.1.2",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "crate_sha256": "bd100e01f1154f2908dfa7d02219aeab25d0b9c7fa955164192e3245255a0c73",
+      "license": "Apache-2.0 OR MIT",
+      "preserved_license": "Apache-2.0 OR MIT",
+      "license_files": [
+        "docs/licenses/leak/README.md"
+      ],
+      "license_text_status": "notice-only",
+      "repository": "https://github.com/jmesmon/leak",
+      "revision": "4cc418b7f5ccaa4010aa31fa9b146a45bef5c480",
+      "path_in_vcs": "",
+      "notes": [
+        "Upstream repository omits a standalone LICENSE file; README.md notice is preserved verbatim."
+      ]
+    },
+    "leaky-cow@0.1.1": {
+      "name": "leaky-cow",
+      "version": "0.1.1",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "crate_sha256": "40a8225d44241fd324a8af2806ba635fc7c8a7e9a7de4d5cf3ef54e71f5926fc",
+      "license": "MIT / Apache-2.0",
+      "preserved_license": "MIT / Apache-2.0",
+      "license_files": [
+        "docs/licenses/rust-leaky-cow/README.md"
+      ],
+      "license_text_status": "notice-only",
+      "repository": "https://github.com/notriddle/rust-leaky-cow",
+      "revision": "74e94437d9d800bd0bb993fdbbb7e138374a320d",
+      "path_in_vcs": "",
+      "notes": [
+        "Upstream repository omits a standalone LICENSE file; README.md notice is preserved verbatim."
+      ]
+    },
+    "lyon@1.0.19": {
+      "name": "lyon",
+      "version": "1.0.19",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "crate_sha256": "bd0578bdecb7d6d88987b8b2b1e3a4e2f81df9d0ece1078623324a567904e7b7",
+      "license": "MIT OR Apache-2.0",
+      "preserved_license": "MIT OR Apache-2.0",
+      "license_files": [
+        "docs/licenses/lyon/LICENSE-APACHE",
+        "docs/licenses/lyon/LICENSE-MIT"
+      ],
+      "license_text_status": "complete",
+      "repository": "https://github.com/nical/lyon",
+      "revision": "56219c95c658d4f39de7b190d98e57d5773ba241",
+      "path_in_vcs": "crates/lyon",
+      "verification": {
+        "method": "cargo-vcs-info",
+        "revision": "56219c95c658d4f39de7b190d98e57d5773ba241",
+        "path_in_vcs": "crates/lyon"
+      }
+    },
+    "lyon_algorithms@1.0.22": {
+      "name": "lyon_algorithms",
+      "version": "1.0.22",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "crate_sha256": "f3a6b9d4e8b48acd531fbf1241ad9b270df6e60b6b92bdea1469f4f40899d805",
+      "license": "MIT OR Apache-2.0",
+      "preserved_license": "MIT OR Apache-2.0",
+      "license_files": [
+        "docs/licenses/lyon/LICENSE-APACHE",
+        "docs/licenses/lyon/LICENSE-MIT"
+      ],
+      "license_text_status": "complete",
+      "repository": "https://github.com/nical/lyon",
+      "revision": "db98d26a1a90076a7a894262dcb51117eef643c8",
+      "path_in_vcs": "crates/algorithms",
+      "verification": {
+        "method": "cargo-vcs-info",
+        "revision": "db98d26a1a90076a7a894262dcb51117eef643c8",
+        "path_in_vcs": "crates/algorithms"
+      }
+    },
+    "lyon_geom@1.0.20": {
+      "name": "lyon_geom",
+      "version": "1.0.20",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "crate_sha256": "d82dd26aa4dc0b5b70b9115de59824842bcb43cf4a28e1b1e6d0ad148c93f93e",
+      "license": "MIT OR Apache-2.0",
+      "preserved_license": "MIT OR Apache-2.0",
+      "license_files": [
+        "docs/licenses/lyon/LICENSE-APACHE",
+        "docs/licenses/lyon/LICENSE-MIT"
+      ],
+      "license_text_status": "complete",
+      "repository": "https://github.com/nical/lyon",
+      "revision": "db98d26a1a90076a7a894262dcb51117eef643c8",
+      "path_in_vcs": "crates/geom",
+      "verification": {
+        "method": "cargo-vcs-info",
+        "revision": "db98d26a1a90076a7a894262dcb51117eef643c8",
+        "path_in_vcs": "crates/geom"
+      }
+    },
+    "lyon_path@1.0.19": {
+      "name": "lyon_path",
+      "version": "1.0.19",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "crate_sha256": "5c463f9c428b7fc5ec885dcd39ce4aa61e29111d0e33483f6f98c74e89d8621e",
+      "license": "MIT OR Apache-2.0",
+      "preserved_license": "MIT OR Apache-2.0",
+      "license_files": [
+        "docs/licenses/lyon/LICENSE-APACHE",
+        "docs/licenses/lyon/LICENSE-MIT"
+      ],
+      "license_text_status": "complete",
+      "repository": "https://github.com/nical/lyon",
+      "revision": "56219c95c658d4f39de7b190d98e57d5773ba241",
+      "path_in_vcs": "crates/path",
+      "verification": {
+        "method": "cargo-vcs-info",
+        "revision": "56219c95c658d4f39de7b190d98e57d5773ba241",
+        "path_in_vcs": "crates/path"
+      }
+    },
+    "lyon_tessellation@1.0.23": {
+      "name": "lyon_tessellation",
+      "version": "1.0.23",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "crate_sha256": "fd4872650e70dc907dd4f7ebc449d7d657a0d2658e423b2e724970870bbbf75b",
+      "license": "MIT OR Apache-2.0",
+      "preserved_license": "MIT OR Apache-2.0",
+      "license_files": [
+        "docs/licenses/lyon/LICENSE-APACHE",
+        "docs/licenses/lyon/LICENSE-MIT"
+      ],
+      "license_text_status": "complete",
+      "repository": "https://github.com/nical/lyon",
+      "revision": "db98d26a1a90076a7a894262dcb51117eef643c8",
+      "path_in_vcs": "crates/tessellation",
+      "verification": {
+        "method": "cargo-vcs-info",
+        "revision": "db98d26a1a90076a7a894262dcb51117eef643c8",
+        "path_in_vcs": "crates/tessellation"
+      }
+    },
+    "mac@0.1.1": {
+      "name": "mac",
+      "version": "0.1.1",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "crate_sha256": "c41e0c4fef86961ac6d6f8a82609f55f31b05e4fce149ac5710e439df7619ba4",
+      "license": "MIT/Apache-2.0",
+      "preserved_license": "MIT/Apache-2.0",
+      "license_files": [
+        "docs/licenses/rust-mac/README.md"
+      ],
+      "license_text_status": "notice-only",
+      "repository": "https://github.com/reem/rust-mac",
+      "revision": "66afc663b68a65633ea165c742b5a9c6734581c2",
+      "path_in_vcs": "",
+      "notes": [
+        "Upstream repository omits a standalone LICENSE file; README.md notice is preserved verbatim."
+      ]
+    },
+    "malloc_buf@0.0.6": {
+      "name": "malloc_buf",
+      "version": "0.0.6",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "crate_sha256": "62bb907fe88d54d8d9ce32a3cceab4218ed2f6b7d35617cafe9adf84e43919cb",
+      "license": "MIT",
+      "preserved_license": "MIT",
+      "license_files": [
+        "docs/licenses/malloc_buf/LICENSE"
+      ],
+      "license_text_status": "complete",
+      "repository": "https://github.com/SSheldon/malloc_buf",
+      "revision": "d9a3e539642bd90e07df458d226b19cdfa606863",
+      "path_in_vcs": "",
+      "verification": {
+        "method": "upstream-git-commit",
+        "revision": "d9a3e539642bd90e07df458d226b19cdfa606863",
+        "path_in_vcs": ""
+      }
+    },
+    "naga@25.0.1": {
+      "name": "naga",
+      "version": "25.0.1",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "crate_sha256": "2b977c445f26e49757f9aca3631c3b8b836942cb278d69a92e7b80d3b24da632",
+      "license": "MIT OR Apache-2.0",
+      "preserved_license": "MIT OR Apache-2.0",
+      "license_files": [
+        "docs/licenses/wgpu/LICENSE.APACHE",
+        "docs/licenses/wgpu/LICENSE.MIT"
+      ],
+      "license_text_status": "complete",
+      "repository": "https://github.com/gfx-rs/wgpu",
+      "revision": "060a779fc5f56560215ea84bda70278cbbd31e72",
+      "path_in_vcs": "naga",
+      "verification": {
+        "method": "cargo-vcs-info",
+        "revision": "060a779fc5f56560215ea84bda70278cbbd31e72",
+        "path_in_vcs": "naga"
       }
     },
     "objc2-encode@4.1.0": {
@@ -170,6 +505,85 @@
       "notes": [
         "The pinned upstream LICENSE.md states MIT licensing and discusses Apple SDK-derived code, but does not contain the MIT terms or a project copyright notice. This entry preserves that notice verbatim; full original MIT text/attribution at this revision could not be verified. Do not treat file presence as proof of complete license terms."
       ]
+    },
+    "pathfinder_geometry@0.5.1": {
+      "name": "pathfinder_geometry",
+      "version": "0.5.1",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "crate_sha256": "0b7b7e7b4ea703700ce73ebf128e1450eb69c3a8329199ffbfb9b2a0418e5ad3",
+      "license": "MIT/Apache-2.0",
+      "preserved_license": "MIT/Apache-2.0",
+      "license_files": [
+        "docs/licenses/pathfinder/LICENSE-APACHE",
+        "docs/licenses/pathfinder/LICENSE-MIT"
+      ],
+      "license_text_status": "complete",
+      "repository": "https://github.com/servo/pathfinder",
+      "revision": "a5e98fac00f433fe2ff4b2135383d82491b8bfc5",
+      "path_in_vcs": ""
+    },
+    "pathfinder_simd@0.5.7": {
+      "name": "pathfinder_simd",
+      "version": "0.5.7",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "crate_sha256": "866282e66a5609f51217181eecb81cf4f2bf78c79d41b662f9cf711e0fcb60ff",
+      "license": "MIT OR Apache-2.0",
+      "preserved_license": "MIT OR Apache-2.0",
+      "license_files": [
+        "docs/licenses/pathfinder/LICENSE-APACHE",
+        "docs/licenses/pathfinder/LICENSE-MIT"
+      ],
+      "license_text_status": "complete",
+      "repository": "https://github.com/servo/pathfinder",
+      "revision": "c1baff34ca00e0fa77d9f5ca015dbbdc0b5268c0",
+      "path_in_vcs": "simd",
+      "verification": {
+        "method": "cargo-vcs-info",
+        "revision": "c1baff34ca00e0fa77d9f5ca015dbbdc0b5268c0",
+        "path_in_vcs": "simd"
+      }
+    },
+    "profiling-procmacros@1.0.18": {
+      "name": "profiling-procmacros",
+      "version": "1.0.18",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "crate_sha256": "4488a4a36b9a4ba6b9334a32a39971f77c1436ec82c38707bce707699cc3bbcb",
+      "license": "MIT OR Apache-2.0",
+      "preserved_license": "MIT OR Apache-2.0",
+      "license_files": [
+        "docs/licenses/profiling/LICENSE-APACHE",
+        "docs/licenses/profiling/LICENSE-MIT"
+      ],
+      "license_text_status": "complete",
+      "repository": "https://github.com/aclysma/profiling",
+      "revision": "8271551172eb6fa4cba47369aedd93790c623df9",
+      "path_in_vcs": "profiling-procmacros",
+      "verification": {
+        "method": "cargo-vcs-info",
+        "revision": "8271551172eb6fa4cba47369aedd93790c623df9",
+        "path_in_vcs": "profiling-procmacros"
+      }
+    },
+    "profiling@1.0.18": {
+      "name": "profiling",
+      "version": "1.0.18",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "crate_sha256": "3d595e54a326bc53c1c197b32d295e14b169e3cfeaa8dc82b529f947fba6bcf5",
+      "license": "MIT OR Apache-2.0",
+      "preserved_license": "MIT OR Apache-2.0",
+      "license_files": [
+        "docs/licenses/profiling/LICENSE-APACHE",
+        "docs/licenses/profiling/LICENSE-MIT"
+      ],
+      "license_text_status": "complete",
+      "repository": "https://github.com/aclysma/profiling",
+      "revision": "8271551172eb6fa4cba47369aedd93790c623df9",
+      "path_in_vcs": "profiling",
+      "verification": {
+        "method": "cargo-vcs-info",
+        "revision": "8271551172eb6fa4cba47369aedd93790c623df9",
+        "path_in_vcs": "profiling"
+      }
     },
     "r-efi@5.3.0": {
       "name": "r-efi",
@@ -269,180 +683,99 @@
         "The crate archive omits license files. LICENSE-APACHE and LICENSE-MIT at this revision are byte-identical to the texts preserved for 0.1.1."
       ]
     },
-    "uniffi_bindgen@0.32.2": {
-      "name": "uniffi_bindgen",
-      "version": "0.32.2",
+    "seahash@4.1.0": {
+      "name": "seahash",
+      "version": "4.1.0",
       "source": "registry+https://github.com/rust-lang/crates.io-index",
-      "crate_sha256": "3df3ced8f0eda3de99f6d50820e8628f443da8e4f447f477d1403ceba29dacbd",
-      "license": "MPL-2.0",
-      "preserved_license": "MPL-2.0",
+      "crate_sha256": "1c107b6f4780854c8b126e228ea8869f4d7b71260f962fefb57b996b8959ba6b",
+      "license": "MIT",
+      "preserved_license": "MIT",
       "license_files": [
-        "docs/licenses/uniffi-rs/LICENSE"
+        "docs/licenses/seahash/LICENSE"
       ],
       "license_text_status": "complete",
-      "repository": "https://github.com/mozilla/uniffi-rs",
-      "revision": "7bc621ee9d0d15371d792612707ba5ed4111f950",
-      "path_in_vcs": "uniffi_bindgen",
+      "repository": "https://gitlab.redox-os.org/redox-os/seahash",
+      "revision": "94b632aeac099031c373599313d5b5f0acbbaec0",
+      "path_in_vcs": ""
+    },
+    "stacksafe-macro@0.1.4": {
+      "name": "stacksafe-macro",
+      "version": "0.1.4",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "crate_sha256": "172175341049678163e979d9107ca3508046d4d2a7c6682bee46ac541b17db69",
+      "license": "Apache-2.0",
+      "preserved_license": "Apache-2.0",
+      "license_files": [
+        "docs/licenses/stacksafe/LICENSE"
+      ],
+      "license_text_status": "complete",
+      "repository": "https://github.com/fast/stacksafe",
+      "revision": "a5c029b7d3a5fe6771ecd79266b6e21313cfa174",
+      "path_in_vcs": "stacksafe-macro",
       "verification": {
         "method": "cargo-vcs-info",
-        "revision": "7bc621ee9d0d15371d792612707ba5ed4111f950",
-        "path_in_vcs": "uniffi_bindgen",
-        "manifest_sha256": "5c87b0d590e6357624bfc2dba530e99c25781172e3722713f24abdfe830a9a88",
-        "manifest_matches_upstream": true
+        "revision": "a5c029b7d3a5fe6771ecd79266b6e21313cfa174",
+        "path_in_vcs": "stacksafe-macro"
       }
     },
-    "uniffi_core@0.32.2": {
-      "name": "uniffi_core",
-      "version": "0.32.2",
+    "stacksafe@0.1.4": {
+      "name": "stacksafe",
+      "version": "0.1.4",
       "source": "registry+https://github.com/rust-lang/crates.io-index",
-      "crate_sha256": "f7530ae8efeaaa488622865966763fe0294832779fff80508c36d69c6a874a6a",
-      "license": "MPL-2.0",
-      "preserved_license": "MPL-2.0",
+      "crate_sha256": "1d9c1172965d317e87ddb6d364a040d958b40a1db82b6ef97da26253a8b3d090",
+      "license": "Apache-2.0",
+      "preserved_license": "Apache-2.0",
       "license_files": [
-        "docs/licenses/uniffi-rs/LICENSE"
+        "docs/licenses/stacksafe/LICENSE"
       ],
       "license_text_status": "complete",
-      "repository": "https://github.com/mozilla/uniffi-rs",
-      "revision": "7bc621ee9d0d15371d792612707ba5ed4111f950",
-      "path_in_vcs": "uniffi_core",
+      "repository": "https://github.com/fast/stacksafe",
+      "revision": "a5c029b7d3a5fe6771ecd79266b6e21313cfa174",
+      "path_in_vcs": "stacksafe",
       "verification": {
         "method": "cargo-vcs-info",
-        "revision": "7bc621ee9d0d15371d792612707ba5ed4111f950",
-        "path_in_vcs": "uniffi_core",
-        "manifest_sha256": "02a798eacc519992762c5d9d3d980f8fbc6be1367d60a29919e963ffaa471a92",
-        "manifest_matches_upstream": true
+        "revision": "a5c029b7d3a5fe6771ecd79266b6e21313cfa174",
+        "path_in_vcs": "stacksafe"
       }
     },
-    "uniffi_internal_macros@0.32.2": {
-      "name": "uniffi_internal_macros",
-      "version": "0.32.2",
+    "svg_fmt@0.4.5": {
+      "name": "svg_fmt",
+      "version": "0.4.5",
       "source": "registry+https://github.com/rust-lang/crates.io-index",
-      "crate_sha256": "0f4bad017164375d99450d70495014810d15a84ba9da6ed14b9628b1424223ba",
-      "license": "MPL-2.0",
-      "preserved_license": "MPL-2.0",
+      "crate_sha256": "0193cc4331cfd2f3d2011ef287590868599a2f33c3e69bc22c1a3d3acf9e02fb",
+      "license": "MIT/Apache-2.0",
+      "preserved_license": "MIT/Apache-2.0",
       "license_files": [
-        "docs/licenses/uniffi-rs/LICENSE"
+        "docs/licenses/rust_debug/LICENSE"
       ],
       "license_text_status": "complete",
-      "repository": "https://github.com/mozilla/uniffi-rs",
-      "revision": "7bc621ee9d0d15371d792612707ba5ed4111f950",
-      "path_in_vcs": "uniffi_internal_macros",
+      "repository": "https://github.com/nical/rust_debug",
+      "revision": "93f414cd572b5c2781df93dbdc068ed13443d05a",
+      "path_in_vcs": "svg_fmt",
       "verification": {
         "method": "cargo-vcs-info",
-        "revision": "7bc621ee9d0d15371d792612707ba5ed4111f950",
-        "path_in_vcs": "uniffi_internal_macros",
-        "manifest_sha256": "ef06cfa3efcd4325a79af3a8d8a57676a5abd85f7864e7392301d1439ea2fc55",
-        "manifest_matches_upstream": true
+        "revision": "93f414cd572b5c2781df93dbdc068ed13443d05a",
+        "path_in_vcs": "svg_fmt"
       }
     },
-    "uniffi_macros@0.32.2": {
-      "name": "uniffi_macros",
-      "version": "0.32.2",
+    "taffy@0.9.0": {
+      "name": "taffy",
+      "version": "0.9.0",
       "source": "registry+https://github.com/rust-lang/crates.io-index",
-      "crate_sha256": "5b855a58da153739ce6e863f6e296edc3716a093768c4d3d957f17f5e4317c60",
-      "license": "MPL-2.0",
-      "preserved_license": "MPL-2.0",
+      "crate_sha256": "a13e5d13f79d558b5d353a98072ca8ca0e99da429467804de959aa8c83c9a004",
+      "license": "MIT",
+      "preserved_license": "MIT",
       "license_files": [
-        "docs/licenses/uniffi-rs/LICENSE"
+        "docs/licenses/taffy/LICENSE.md"
       ],
       "license_text_status": "complete",
-      "repository": "https://github.com/mozilla/uniffi-rs",
-      "revision": "7bc621ee9d0d15371d792612707ba5ed4111f950",
-      "path_in_vcs": "uniffi_macros",
+      "repository": "https://github.com/DioxusLabs/taffy",
+      "revision": "599b1b7d7410d97e13bafc4c01fbe6d7a9cf060a",
+      "path_in_vcs": "",
       "verification": {
         "method": "cargo-vcs-info",
-        "revision": "7bc621ee9d0d15371d792612707ba5ed4111f950",
-        "path_in_vcs": "uniffi_macros",
-        "manifest_sha256": "09a6f25ff0fe2ae5003252d1b936f096c5bc1f4adaa169cf40e148ccb70aa132",
-        "manifest_matches_upstream": true
-      }
-    },
-    "uniffi_meta@0.32.2": {
-      "name": "uniffi_meta",
-      "version": "0.32.2",
-      "source": "registry+https://github.com/rust-lang/crates.io-index",
-      "crate_sha256": "af0c88664a9cb9559856f5a250283c9708923b303170e2e5c7db8f4ad65e9459",
-      "license": "MPL-2.0",
-      "preserved_license": "MPL-2.0",
-      "license_files": [
-        "docs/licenses/uniffi-rs/LICENSE"
-      ],
-      "license_text_status": "complete",
-      "repository": "https://github.com/mozilla/uniffi-rs",
-      "revision": "7bc621ee9d0d15371d792612707ba5ed4111f950",
-      "path_in_vcs": "uniffi_meta",
-      "verification": {
-        "method": "cargo-vcs-info",
-        "revision": "7bc621ee9d0d15371d792612707ba5ed4111f950",
-        "path_in_vcs": "uniffi_meta",
-        "manifest_sha256": "585a9cbf98c6b273bfead57d4c700a822734fc2a512e3005a10b92ea247ead20",
-        "manifest_matches_upstream": true
-      }
-    },
-    "uniffi_pipeline@0.32.2": {
-      "name": "uniffi_pipeline",
-      "version": "0.32.2",
-      "source": "registry+https://github.com/rust-lang/crates.io-index",
-      "crate_sha256": "d00f5c044b4a3dca0b1226c92ddaeea626f337470e22180dd182160c87a06b0b",
-      "license": "MPL-2.0",
-      "preserved_license": "MPL-2.0",
-      "license_files": [
-        "docs/licenses/uniffi-rs/LICENSE"
-      ],
-      "license_text_status": "complete",
-      "repository": "https://github.com/mozilla/uniffi-rs",
-      "revision": "7bc621ee9d0d15371d792612707ba5ed4111f950",
-      "path_in_vcs": "uniffi_pipeline",
-      "verification": {
-        "method": "cargo-vcs-info",
-        "revision": "7bc621ee9d0d15371d792612707ba5ed4111f950",
-        "path_in_vcs": "uniffi_pipeline",
-        "manifest_sha256": "e9e4f9d1f24079c6e92a51392435d4d6a683a31ca87ff74758c9f5c3ffa0673b",
-        "manifest_matches_upstream": true
-      }
-    },
-    "uniffi_udl@0.32.2": {
-      "name": "uniffi_udl",
-      "version": "0.32.2",
-      "source": "registry+https://github.com/rust-lang/crates.io-index",
-      "crate_sha256": "55dfd9c778d6b39cb5acd541d9ff63431974035d2bad83c897b766a6ee3152ac",
-      "license": "MPL-2.0",
-      "preserved_license": "MPL-2.0",
-      "license_files": [
-        "docs/licenses/uniffi-rs/LICENSE"
-      ],
-      "license_text_status": "complete",
-      "repository": "https://github.com/mozilla/uniffi-rs",
-      "revision": "7bc621ee9d0d15371d792612707ba5ed4111f950",
-      "path_in_vcs": "uniffi_udl",
-      "verification": {
-        "method": "cargo-vcs-info",
-        "revision": "7bc621ee9d0d15371d792612707ba5ed4111f950",
-        "path_in_vcs": "uniffi_udl",
-        "manifest_sha256": "db699a778e0ed7a1a657389bc7082e5412bdb264f69debd19d7f4b8be7199d7d",
-        "manifest_matches_upstream": true
-      }
-    },
-    "uniffi@0.32.2": {
-      "name": "uniffi",
-      "version": "0.32.2",
-      "source": "registry+https://github.com/rust-lang/crates.io-index",
-      "crate_sha256": "76407f5f396a2c949a069eff4a9fca9ce462410eb872bffef4c2b7b89804a77a",
-      "license": "MPL-2.0",
-      "preserved_license": "MPL-2.0",
-      "license_files": [
-        "docs/licenses/uniffi-rs/LICENSE"
-      ],
-      "license_text_status": "complete",
-      "repository": "https://github.com/mozilla/uniffi-rs",
-      "revision": "7bc621ee9d0d15371d792612707ba5ed4111f950",
-      "path_in_vcs": "uniffi",
-      "verification": {
-        "method": "cargo-vcs-info",
-        "revision": "7bc621ee9d0d15371d792612707ba5ed4111f950",
-        "path_in_vcs": "uniffi",
-        "manifest_sha256": "7f23afc7bc4bcd8ded7ad27b838f63dc2ea303322fef2287d4e0b4385766068b",
-        "manifest_matches_upstream": true
+        "revision": "599b1b7d7410d97e13bafc4c01fbe6d7a9cf060a",
+        "path_in_vcs": ""
       }
     },
     "valuable@0.1.1": {
@@ -562,6 +895,27 @@
       "notes": [
         "The crate omits .cargo_vcs_info.json. The pinned revision is a verified source-content match, not a claimed publishing commit."
       ]
+    },
+    "zune-inflate@0.2.54": {
+      "name": "zune-inflate",
+      "version": "0.2.54",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "crate_sha256": "73ab332fe2f6680068f3582b16a24f90ad7096d5d39b974d1c0aff0125116f02",
+      "license": "MIT OR Apache-2.0 OR Zlib",
+      "preserved_license": "MIT OR Apache-2.0 OR Zlib",
+      "license_files": [
+        "docs/licenses/zune-image/LICENSE-ZLIB",
+        "docs/licenses/zune-image/LICENSE.md"
+      ],
+      "license_text_status": "complete",
+      "repository": "https://github.com/etemesi254/zune-image",
+      "revision": "69502ce83fdfecdd0beefd677e2abb3781b29d98",
+      "path_in_vcs": "zune-inflate",
+      "verification": {
+        "method": "cargo-vcs-info",
+        "revision": "69502ce83fdfecdd0beefd677e2abb3781b29d98",
+        "path_in_vcs": "zune-inflate"
+      }
     }
   },
   "files": {
@@ -584,6 +938,61 @@
           "revision": "378ac7461ecac29fde9e10df7b08359d1315a9ad",
           "path": "LICENSE-MIT",
           "url": "https://raw.githubusercontent.com/zrzka/anes-rs/378ac7461ecac29fde9e10df7b08359d1315a9ad/LICENSE-MIT"
+        }
+      ]
+    },
+    "docs/licenses/convert-case/LICENSE": {
+      "sha256": "aed7b1758e35afa0cd0fde059d61950747ca11cd0e5e169cb21c11608daed772",
+      "sources": [
+        {
+          "repository": "https://github.com/rutrum/convert-case",
+          "revision": "637e1aec1717e3a4af07dff1c1dec7a4eb971b2a",
+          "path": "LICENSE",
+          "url": "https://raw.githubusercontent.com/rutrum/convert-case/637e1aec1717e3a4af07dff1c1dec7a4eb971b2a/LICENSE"
+        }
+      ]
+    },
+    "docs/licenses/dwrote-rs/README.md": {
+      "sha256": "d69d75705e2582721cbfb2d3b4b2af052c71679057a0b2ac53a22c03f1755bba",
+      "sources": [
+        {
+          "repository": "https://github.com/servo/dwrote-rs",
+          "revision": "5bbe910f7156213cdbaca4e1addfe85ea8b421ef",
+          "path": "README.md",
+          "url": "https://raw.githubusercontent.com/servo/dwrote-rs/5bbe910f7156213cdbaca4e1addfe85ea8b421ef/README.md"
+        }
+      ]
+    },
+    "docs/licenses/gloo/LICENSE-APACHE": {
+      "sha256": "a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2",
+      "sources": [
+        {
+          "repository": "https://github.com/rustwasm/gloo",
+          "revision": "f3bb1d1a1c33dbcccaf26446aca7d0cea8e9d574",
+          "path": "LICENSE-APACHE",
+          "url": "https://raw.githubusercontent.com/rustwasm/gloo/f3bb1d1a1c33dbcccaf26446aca7d0cea8e9d574/LICENSE-APACHE"
+        }
+      ]
+    },
+    "docs/licenses/gloo/LICENSE-MIT": {
+      "sha256": "5a6f5443ea473f130adbdcf84254761d1292bc79759b5253915d4b5e7afbef66",
+      "sources": [
+        {
+          "repository": "https://github.com/rustwasm/gloo",
+          "revision": "f3bb1d1a1c33dbcccaf26446aca7d0cea8e9d574",
+          "path": "LICENSE-MIT",
+          "url": "https://raw.githubusercontent.com/rustwasm/gloo/f3bb1d1a1c33dbcccaf26446aca7d0cea8e9d574/LICENSE-MIT"
+        }
+      ]
+    },
+    "docs/licenses/hexf/LICENSE": {
+      "sha256": "3662a9adfe6feddb077f96dfad3cb30408540a2a3eae5a656b7ff4375e622be0",
+      "sources": [
+        {
+          "repository": "https://github.com/lifthrasiir/hexf",
+          "revision": "0e69bc4f63895feb51e9b738a8a2d4ec9398957b",
+          "path": "LICENSE",
+          "url": "https://raw.githubusercontent.com/lifthrasiir/hexf/0e69bc4f63895feb51e9b738a8a2d4ec9398957b/LICENSE"
         }
       ]
     },
@@ -643,6 +1052,62 @@
         }
       ]
     },
+    "docs/licenses/leak/README.md": {
+      "sha256": "f011e5b4cf7c5e422d12f1cd2a694e021b1d02ce4f2bfe192cac0eaed9558691",
+      "sources": [
+        {
+          "repository": "https://github.com/jmesmon/leak",
+          "revision": "4cc418b7f5ccaa4010aa31fa9b146a45bef5c480",
+          "path": "README.md",
+          "url": "https://raw.githubusercontent.com/jmesmon/leak/4cc418b7f5ccaa4010aa31fa9b146a45bef5c480/README.md"
+        }
+      ]
+    },
+    "docs/licenses/lyon/LICENSE-APACHE": {
+      "sha256": "216486f29671a4262efe32af6d84a75bef398127f8c5f369b5c8305983887a06",
+      "sources": [
+        {
+          "repository": "https://github.com/nical/lyon",
+          "revision": "56219c95c658d4f39de7b190d98e57d5773ba241",
+          "path": "LICENSE-APACHE",
+          "url": "https://raw.githubusercontent.com/nical/lyon/56219c95c658d4f39de7b190d98e57d5773ba241/LICENSE-APACHE"
+        },
+        {
+          "repository": "https://github.com/nical/lyon",
+          "revision": "db98d26a1a90076a7a894262dcb51117eef643c8",
+          "path": "LICENSE-APACHE",
+          "url": "https://raw.githubusercontent.com/nical/lyon/db98d26a1a90076a7a894262dcb51117eef643c8/LICENSE-APACHE"
+        }
+      ]
+    },
+    "docs/licenses/lyon/LICENSE-MIT": {
+      "sha256": "80f275e90d799911ed3830a7f242a2ef5a4ade2092fe0aa07bfb2d2cf2f2b95e",
+      "sources": [
+        {
+          "repository": "https://github.com/nical/lyon",
+          "revision": "56219c95c658d4f39de7b190d98e57d5773ba241",
+          "path": "LICENSE-MIT",
+          "url": "https://raw.githubusercontent.com/nical/lyon/56219c95c658d4f39de7b190d98e57d5773ba241/LICENSE-MIT"
+        },
+        {
+          "repository": "https://github.com/nical/lyon",
+          "revision": "db98d26a1a90076a7a894262dcb51117eef643c8",
+          "path": "LICENSE-MIT",
+          "url": "https://raw.githubusercontent.com/nical/lyon/db98d26a1a90076a7a894262dcb51117eef643c8/LICENSE-MIT"
+        }
+      ]
+    },
+    "docs/licenses/malloc_buf/LICENSE": {
+      "sha256": "aced7b57e474a63edb5a724954222bf7659c01ceef0e648a03af799582991db7",
+      "sources": [
+        {
+          "repository": "https://github.com/SSheldon/malloc_buf",
+          "revision": "d9a3e539642bd90e07df458d226b19cdfa606863",
+          "path": "LICENSE",
+          "url": "https://raw.githubusercontent.com/SSheldon/malloc_buf/d9a3e539642bd90e07df458d226b19cdfa606863/LICENSE"
+        }
+      ]
+    },
     "docs/licenses/objc2/LICENSE.md": {
       "sha256": "7f976f7e9cb2d87df7230606feb932c3f21ac0e664045a775b600046ff850c54",
       "sources": [
@@ -669,6 +1134,50 @@
           "revision": "d7d2fa23ceaa5e6096c923b081040e5d81b3b9df",
           "path": "LICENSE.md",
           "url": "https://raw.githubusercontent.com/madsmtm/objc2/d7d2fa23ceaa5e6096c923b081040e5d81b3b9df/LICENSE.md"
+        }
+      ]
+    },
+    "docs/licenses/pathfinder/LICENSE-APACHE": {
+      "sha256": "a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2",
+      "sources": [
+        {
+          "repository": "https://github.com/servo/pathfinder",
+          "revision": "c1baff34ca00e0fa77d9f5ca015dbbdc0b5268c0",
+          "path": "LICENSE-APACHE",
+          "url": "https://raw.githubusercontent.com/servo/pathfinder/c1baff34ca00e0fa77d9f5ca015dbbdc0b5268c0/LICENSE-APACHE"
+        }
+      ]
+    },
+    "docs/licenses/pathfinder/LICENSE-MIT": {
+      "sha256": "0621878e61f0d0fda054bcbe02df75192c28bde1ecc8289cbd86aeba2dd72720",
+      "sources": [
+        {
+          "repository": "https://github.com/servo/pathfinder",
+          "revision": "c1baff34ca00e0fa77d9f5ca015dbbdc0b5268c0",
+          "path": "LICENSE-MIT",
+          "url": "https://raw.githubusercontent.com/servo/pathfinder/c1baff34ca00e0fa77d9f5ca015dbbdc0b5268c0/LICENSE-MIT"
+        }
+      ]
+    },
+    "docs/licenses/profiling/LICENSE-APACHE": {
+      "sha256": "10d30a673cd5e9349bdc02aeb48f14b3386d27d0da32df8f0a555d4aa16aa551",
+      "sources": [
+        {
+          "repository": "https://github.com/aclysma/profiling",
+          "revision": "8271551172eb6fa4cba47369aedd93790c623df9",
+          "path": "LICENSE-APACHE",
+          "url": "https://raw.githubusercontent.com/aclysma/profiling/8271551172eb6fa4cba47369aedd93790c623df9/LICENSE-APACHE"
+        }
+      ]
+    },
+    "docs/licenses/profiling/LICENSE-MIT": {
+      "sha256": "c8167fdeeed46d3f244d3f85c5bf998ce889343691c32be2c61a8bc4b5c08333",
+      "sources": [
+        {
+          "repository": "https://github.com/aclysma/profiling",
+          "revision": "8271551172eb6fa4cba47369aedd93790c623df9",
+          "path": "LICENSE-MIT",
+          "url": "https://raw.githubusercontent.com/aclysma/profiling/8271551172eb6fa4cba47369aedd93790c623df9/LICENSE-MIT"
         }
       ]
     },
@@ -702,6 +1211,84 @@
           "revision": "e665c36cb14752a61cd777fbd06dbef8474f2add",
           "path": "LICENSE",
           "url": "https://raw.githubusercontent.com/ratatui/ratatui/e665c36cb14752a61cd777fbd06dbef8474f2add/LICENSE"
+        }
+      ]
+    },
+    "docs/licenses/rust-block/README.md": {
+      "sha256": "01c56329fa14f48ea1c9c7986c3660c41beeff2477f61c2d36bd8e666b9fc562",
+      "sources": [
+        {
+          "repository": "https://github.com/SSheldon/rust-block",
+          "revision": "47178790cfc9d4a8b092051d8b413b78bd31254a",
+          "path": "README.md",
+          "url": "https://raw.githubusercontent.com/SSheldon/rust-block/47178790cfc9d4a8b092051d8b413b78bd31254a/README.md"
+        }
+      ]
+    },
+    "docs/licenses/rust-ctor/LICENSE-APACHE": {
+      "sha256": "a8ad31b1c3f40dca5a84119351b8fa8ddc868edd77fad8a8ebf6d8f2d16fa4ae",
+      "sources": [
+        {
+          "repository": "https://github.com/mmastrac/rust-ctor",
+          "revision": "e8c8b4a82de72311a5257db0502ced728081e745",
+          "path": "LICENSE-APACHE",
+          "url": "https://raw.githubusercontent.com/mmastrac/rust-ctor/e8c8b4a82de72311a5257db0502ced728081e745/LICENSE-APACHE"
+        },
+        {
+          "repository": "https://github.com/mmastrac/rust-ctor",
+          "revision": "b05136ac964049a1ee29de763d0b119c42258567",
+          "path": "LICENSE-APACHE",
+          "url": "https://raw.githubusercontent.com/mmastrac/rust-ctor/b05136ac964049a1ee29de763d0b119c42258567/LICENSE-APACHE"
+        }
+      ]
+    },
+    "docs/licenses/rust-ctor/LICENSE-MIT": {
+      "sha256": "bccaa8b6c09f94e81f06696e179dbe058464bbdfbc823b6d49cada1d71e84ac3",
+      "sources": [
+        {
+          "repository": "https://github.com/mmastrac/rust-ctor",
+          "revision": "e8c8b4a82de72311a5257db0502ced728081e745",
+          "path": "LICENSE-MIT",
+          "url": "https://raw.githubusercontent.com/mmastrac/rust-ctor/e8c8b4a82de72311a5257db0502ced728081e745/LICENSE-MIT"
+        },
+        {
+          "repository": "https://github.com/mmastrac/rust-ctor",
+          "revision": "b05136ac964049a1ee29de763d0b119c42258567",
+          "path": "LICENSE-MIT",
+          "url": "https://raw.githubusercontent.com/mmastrac/rust-ctor/b05136ac964049a1ee29de763d0b119c42258567/LICENSE-MIT"
+        }
+      ]
+    },
+    "docs/licenses/rust-leaky-cow/README.md": {
+      "sha256": "655b84c22abd3a40ab5e6c76460fe2c90c9c254f29f9ed2a1bb8268caf42f4e2",
+      "sources": [
+        {
+          "repository": "https://github.com/notriddle/rust-leaky-cow",
+          "revision": "74e94437d9d800bd0bb993fdbbb7e138374a320d",
+          "path": "README.md",
+          "url": "https://raw.githubusercontent.com/notriddle/rust-leaky-cow/74e94437d9d800bd0bb993fdbbb7e138374a320d/README.md"
+        }
+      ]
+    },
+    "docs/licenses/rust-mac/README.md": {
+      "sha256": "8edb7a912d295acf1e1cfeafdd19a6813a63b301c7bbfda3c67f65509bd8d8cc",
+      "sources": [
+        {
+          "repository": "https://github.com/reem/rust-mac",
+          "revision": "66afc663b68a65633ea165c742b5a9c6734581c2",
+          "path": "README.md",
+          "url": "https://raw.githubusercontent.com/reem/rust-mac/66afc663b68a65633ea165c742b5a9c6734581c2/README.md"
+        }
+      ]
+    },
+    "docs/licenses/rust_debug/LICENSE": {
+      "sha256": "7e98bed7f100747aaae7d82ab94fbe6b76fd6b84b09a3aaa413bff8196d0fbb1",
+      "sources": [
+        {
+          "repository": "https://github.com/nical/rust_debug",
+          "revision": "93f414cd572b5c2781df93dbdc068ed13443d05a",
+          "path": "LICENSE",
+          "url": "https://raw.githubusercontent.com/nical/rust_debug/93f414cd572b5c2781df93dbdc068ed13443d05a/LICENSE"
         }
       ]
     },
@@ -739,14 +1326,36 @@
         }
       ]
     },
-    "docs/licenses/uniffi-rs/LICENSE": {
-      "sha256": "1f256ecad192880510e84ad60474eab7589218784b9a50bc7ceee34c2b91f1d5",
+    "docs/licenses/seahash/LICENSE": {
+      "sha256": "23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3",
       "sources": [
         {
-          "repository": "https://github.com/mozilla/uniffi-rs",
-          "revision": "7bc621ee9d0d15371d792612707ba5ed4111f950",
+          "repository": "https://gitlab.redox-os.org/redox-os/seahash",
+          "revision": "74c02182146d1edd7c91a9e6eddefc7390682a70",
           "path": "LICENSE",
-          "url": "https://raw.githubusercontent.com/mozilla/uniffi-rs/7bc621ee9d0d15371d792612707ba5ed4111f950/LICENSE"
+          "url": "https://gitlab.redox-os.org/redox-os/seahash/-/raw/74c02182146d1edd7c91a9e6eddefc7390682a70/LICENSE"
+        }
+      ]
+    },
+    "docs/licenses/stacksafe/LICENSE": {
+      "sha256": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4",
+      "sources": [
+        {
+          "repository": "https://github.com/fast/stacksafe",
+          "revision": "a5c029b7d3a5fe6771ecd79266b6e21313cfa174",
+          "path": "LICENSE",
+          "url": "https://raw.githubusercontent.com/fast/stacksafe/a5c029b7d3a5fe6771ecd79266b6e21313cfa174/LICENSE"
+        }
+      ]
+    },
+    "docs/licenses/taffy/LICENSE.md": {
+      "sha256": "a7083ef3dd41a65eeb2162c2c091b0082e2724fb4c6ed029b363c7840d244ecd",
+      "sources": [
+        {
+          "repository": "https://github.com/DioxusLabs/taffy",
+          "revision": "599b1b7d7410d97e13bafc4c01fbe6d7a9cf060a",
+          "path": "LICENSE.md",
+          "url": "https://raw.githubusercontent.com/DioxusLabs/taffy/599b1b7d7410d97e13bafc4c01fbe6d7a9cf060a/LICENSE.md"
         }
       ]
     },
@@ -778,6 +1387,28 @@
         }
       ]
     },
+    "docs/licenses/wgpu/LICENSE.APACHE": {
+      "sha256": "a6cba85bc92e0cff7a450b1d873c0eaa2e9fc96bf472df0247a26bec77bf3ff9",
+      "sources": [
+        {
+          "repository": "https://github.com/gfx-rs/wgpu",
+          "revision": "060a779fc5f56560215ea84bda70278cbbd31e72",
+          "path": "LICENSE.APACHE",
+          "url": "https://raw.githubusercontent.com/gfx-rs/wgpu/060a779fc5f56560215ea84bda70278cbbd31e72/LICENSE.APACHE"
+        }
+      ]
+    },
+    "docs/licenses/wgpu/LICENSE.MIT": {
+      "sha256": "c7fea58d1cfe49634cd92e54fc10a9d871f4b275321a4cd8c09e449122caaeb4",
+      "sources": [
+        {
+          "repository": "https://github.com/gfx-rs/wgpu",
+          "revision": "060a779fc5f56560215ea84bda70278cbbd31e72",
+          "path": "LICENSE.MIT",
+          "url": "https://raw.githubusercontent.com/gfx-rs/wgpu/060a779fc5f56560215ea84bda70278cbbd31e72/LICENSE.MIT"
+        }
+      ]
+    },
     "docs/licenses/winapi-rs/LICENSE-APACHE": {
       "sha256": "b40930bbcf80744c86c46a12bc9da056641d722716c378f5659b9e555ef833e1",
       "sources": [
@@ -797,6 +1428,28 @@
           "revision": "9497609ef44cc9bcd16cd2411c0ee6ccaf5483aa",
           "path": "LICENSE-MIT",
           "url": "https://raw.githubusercontent.com/retep998/winapi-rs/9497609ef44cc9bcd16cd2411c0ee6ccaf5483aa/LICENSE-MIT"
+        }
+      ]
+    },
+    "docs/licenses/zune-image/LICENSE-ZLIB": {
+      "sha256": "7fa429541e55b1509909e058f2d21a37467e4958ec713b357f6e0cf9dc4ee352",
+      "sources": [
+        {
+          "repository": "https://github.com/etemesi254/zune-image",
+          "revision": "69502ce83fdfecdd0beefd677e2abb3781b29d98",
+          "path": "LICENSE-ZLIB",
+          "url": "https://raw.githubusercontent.com/etemesi254/zune-image/69502ce83fdfecdd0beefd677e2abb3781b29d98/LICENSE-ZLIB"
+        }
+      ]
+    },
+    "docs/licenses/zune-image/LICENSE.md": {
+      "sha256": "e870d7fd7819a9f0453c62798cb52ae95d148a8c91dc2de1d983f997143c72de",
+      "sources": [
+        {
+          "repository": "https://github.com/etemesi254/zune-image",
+          "revision": "69502ce83fdfecdd0beefd677e2abb3781b29d98",
+          "path": "LICENSE.md",
+          "url": "https://raw.githubusercontent.com/etemesi254/zune-image/69502ce83fdfecdd0beefd677e2abb3781b29d98/LICENSE.md"
         }
       ]
     }

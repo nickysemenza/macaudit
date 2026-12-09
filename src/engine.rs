@@ -2271,7 +2271,7 @@ mod tests {
         assert!(serialized_size(&finding).unwrap() * 2 < budget.limit());
         assert!(finding_reservation(&finding, &budget).is_err());
         assert_eq!(budget.used(), 0);
-        let budget = MemoryBudget::new(256 * 1024);
+        let budget = MemoryBudget::new(4 * 2048 * std::mem::size_of::<serde_json::Value>());
         let reservation = finding_reservation(&finding, &budget).unwrap();
         assert_eq!(
             finding_storage_bytes(&finding).unwrap(),

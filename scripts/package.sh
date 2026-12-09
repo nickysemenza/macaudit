@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Build and sign everything a release ships, into one staging directory:
 #
-#   <staging-dir>/MacAudit.app   Release app, Developer ID signed
+#   <staging-dir>/MacAudit.app   Release GPUI app, Developer ID signed
 #   <staging-dir>/macaudit       CLI, Developer ID signed, hardened runtime
 #
 # The Homebrew cask (nickysemenza/homebrew-tap, Casks/macaudit.rb) installs
@@ -15,97 +15,101 @@
 #                   "-" ad-hoc signs, for a build on a machine without the
 #                   certificate — such a build cannot be notarized)
 #   BUILD_NUMBER    CFBundleVersion (default 1; release.yml passes the run number)
-#
-# arm64 only: the cask declares `depends_on arch: :arm64`, so there is no
-# lipo step here and the app is built with ARCHS=arm64 (the xcframework
-# from build-ffi.sh carries a single arm64 slice, which a default Release
-# build would fail to link for x86_64).
 set -euo pipefail
 
 VERSION=${1:?usage: scripts/package.sh <version> <staging-dir>}
 STAGE=${2:?usage: scripts/package.sh <version> <staging-dir>}
 SIGN_IDENTITY=${SIGN_IDENTITY:-Developer ID Application}
 BUILD_NUMBER=${BUILD_NUMBER:-1}
-TEAM=Y9A97FXT63
 TARGET=aarch64-apple-darwin
 
 cd "$(dirname "$0")/.."
 ROOT=$(pwd)
+
+if ! command -v cargo >/dev/null 2>&1; then
+  for dir in "$HOME/.cargo/bin" /opt/homebrew/opt/rustup/bin /usr/local/opt/rustup/bin; do
+    if [ -x "$dir/cargo" ]; then
+      export PATH="$dir:$PATH"
+      break
+    fi
+  done
+fi
 TARGET_DIR=$(cargo devtools target-directory)
 case "$STAGE" in /*) ;; *) STAGE="$ROOT/$STAGE" ;; esac
 
 # The tag is the only version source: build.rs bakes MACAUDIT_VERSION into
-# `macaudit --version` and the User-Agent, and the xcodebuild line below
-# passes the same value as MARKETING_VERSION. Verified after the build.
+# `macaudit --version`, `MacAudit --version`, and the User-Agent; Info.plist
+# receives the release core in front of the first "-".
 export MACAUDIT_VERSION="$VERSION"
-
-# A per-merge build's version is a describe (0.1.3-5-gabc1234). The CLI
-# reports all of it; CFBundleShortVersionString is meant to be dotted
-# integers, so the app gets the release core in front of the first "-".
 APP_VERSION=${VERSION%%-*}
-
-# Same floor as the app so the CLI runs on the same macOS versions.
 export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-14.0}"
 
 echo "== cargo build (release, $TARGET)"
-cargo build --release --locked -p macaudit --target "$TARGET"
+cargo build --release --locked -p macaudit -p macaudit-app --target "$TARGET"
 CLI="$TARGET_DIR/$TARGET/release/macaudit"
+APP_BIN="$TARGET_DIR/$TARGET/release/macaudit-app"
 
-echo "== engine static library + Swift bindings"
-scripts/build-ffi.sh --release
-
-echo "== xcodegen"
-xcodegen generate --spec apps/MacAudit/project.yml
-
-echo "== xcodebuild (Release, signed: $SIGN_IDENTITY)"
-# CODE_SIGN_INJECT_BASE_ENTITLEMENTS=NO: `xcodebuild build` (unlike
-# `archive`) injects com.apple.security.get-task-allow into the signature,
-# which the notary service rejects outright. Distribution builds must not
-# carry it. DEVELOPMENT_TEAM is stated because the Developer ID identity
-# lookup is keyed on it; an ad-hoc identity has no team.
-XCODE_SIGN_ARGS=(CODE_SIGN_STYLE=Manual "CODE_SIGN_IDENTITY=$SIGN_IDENTITY")
-if [ "$SIGN_IDENTITY" = "-" ]; then
-  XCODE_SIGN_ARGS+=(DEVELOPMENT_TEAM=)
-else
-  XCODE_SIGN_ARGS+=("DEVELOPMENT_TEAM=$TEAM" "OTHER_CODE_SIGN_FLAGS=--timestamp")
-fi
-DERIVED="$ROOT/build/DerivedData"
-xcodebuild -quiet -project apps/MacAudit/MacAudit.xcodeproj -scheme MacAudit \
-  -configuration Release -destination 'platform=macOS,arch=arm64' \
-  -onlyUsePackageVersionsFromResolvedFile -skipMacroValidation \
-  -derivedDataPath "$DERIVED" ARCHS=arm64 \
-  "${XCODE_SIGN_ARGS[@]}" CODE_SIGN_INJECT_BASE_ENTITLEMENTS=NO \
-  "MARKETING_VERSION=$APP_VERSION" "CURRENT_PROJECT_VERSION=$BUILD_NUMBER" \
-  build
-APP="$DERIVED/Build/Products/Release/MacAudit.app"
-
-echo "== stage $STAGE"
+echo "== assemble MacAudit.app"
 rm -rf "$STAGE"
 mkdir -p "$STAGE"
-ditto "$APP" "$STAGE/MacAudit.app"
+APP="$STAGE/MacAudit.app"
+mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+cp "$APP_BIN" "$APP/Contents/MacOS/MacAudit"
+chmod +x "$APP/Contents/MacOS/MacAudit"
+
+sed \
+  -e "s/@APP_VERSION@/$APP_VERSION/g" \
+  -e "s/@BUILD_NUMBER@/$BUILD_NUMBER/g" \
+  "$ROOT/crates/macaudit-app/resources/Info.plist.in" \
+  > "$APP/Contents/Info.plist"
+printf 'APPL????' > "$APP/Contents/PkgInfo"
+
+if xcrun --find actool >/dev/null 2>&1; then
+  ICON_TMP=$(mktemp -d)
+  trap 'rm -rf "$ICON_TMP"' EXIT
+  xcrun actool "$ROOT/crates/macaudit-app/resources/AppIcon.icon" \
+    --compile "$APP/Contents/Resources" \
+    --output-format human-readable-text \
+    --app-icon AppIcon \
+    --include-all-app-icons \
+    --enable-on-demand-resources NO \
+    --development-region en \
+    --target-device mac \
+    --minimum-deployment-target "$MACOSX_DEPLOYMENT_TARGET" \
+    --platform macosx \
+    --output-partial-info-plist "$ICON_TMP/assetcatalog_generated_info.plist" >/dev/null
+fi
+
 cp "$CLI" "$STAGE/macaudit"
 cargo devtools third-party-notices "$STAGE/THIRD-PARTY-NOTICES.txt"
 
-echo "== codesign macaudit"
-# The hardened runtime and a secure timestamp are what notarization checks
-# for on a bare executable; cargo's output only carries the linker's ad-hoc
-# signature.
+echo "== codesign ($SIGN_IDENTITY)"
 CODESIGN_ARGS=(--force --options runtime --sign "$SIGN_IDENTITY")
 [ "$SIGN_IDENTITY" != "-" ] && CODESIGN_ARGS+=(--timestamp)
+
+codesign "${CODESIGN_ARGS[@]}" \
+  --entitlements "$ROOT/crates/macaudit-app/resources/MacAudit.entitlements" \
+  "$APP"
 codesign "${CODESIGN_ARGS[@]}" "$STAGE/macaudit"
 
 echo "== verify"
-codesign --verify --deep --strict "$STAGE/MacAudit.app"
+codesign --verify --deep --strict "$APP"
 codesign --verify --strict "$STAGE/macaudit"
+
 GOT=$("$STAGE/macaudit" --version)
 if [ "$GOT" != "macaudit $VERSION" ]; then
   echo "error: built CLI reports '$GOT', expected 'macaudit $VERSION'" >&2
   exit 1
 fi
-PLIST_VERSION=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$STAGE/MacAudit.app/Contents/Info.plist")
+APP_GOT=$("$APP/Contents/MacOS/MacAudit" --version)
+if [ "$APP_GOT" != "MacAudit $VERSION" ]; then
+  echo "error: built app reports '$APP_GOT', expected 'MacAudit $VERSION'" >&2
+  exit 1
+fi
+PLIST_VERSION=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP/Contents/Info.plist")
 if [ "$PLIST_VERSION" != "$APP_VERSION" ]; then
   echo "error: app bundle reports version '$PLIST_VERSION', expected '$APP_VERSION'" >&2
   exit 1
 fi
-echo "done: $STAGE/MacAudit.app ($PLIST_VERSION, build $BUILD_NUMBER)"
+echo "done: $APP ($PLIST_VERSION, build $BUILD_NUMBER)"
 echo "      $STAGE/macaudit ($GOT)"
