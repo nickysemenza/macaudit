@@ -131,11 +131,9 @@ impl<'a> Sizer<'a> {
     }
 
     fn compute(&self, path: &Path) -> Sized {
-        for tree in self.trees.iter().filter(|tree| tree.complete) {
-            if let Some(node) = tree.node.find(&tree.root, path) {
-                if node.errors == 0 {
-                    return Sized::Dir(node.alloc);
-                }
+        for tree in self.trees {
+            if let Some(node) = tree.complete_node(path) {
+                return Sized::Dir(node.alloc);
             }
         }
         match std::fs::symlink_metadata(path) {
@@ -245,6 +243,7 @@ mod tests {
             files: if alloc > 0 { 1 } else { 0 },
             dirs: 0,
             errors,
+            partial_flags: 0,
             children: Box::new([]),
         }
     }
@@ -323,6 +322,36 @@ mod tests {
             Sizer::new(&trees).bytes_of(Path::new("/home/dev/proj")),
             Sized::Unsized
         );
+    }
+
+    #[test]
+    fn bytes_of_uses_clean_subtree_even_when_sibling_branch_has_tcc_errors() {
+        let mut tree = tiny_tree(
+            "/Users/dev",
+            vec![
+                leaf("tcc-locked", 0, 5),
+                leaf("cubby", 4_000, 0),
+                leaf(".t3", 10_000, 0),
+            ],
+        );
+        // Simulate a finished home walk where TCC errors made the whole root
+        // `complete = false`, while `cubby` and `.t3` themselves are clean.
+        Arc::get_mut(&mut tree).unwrap().complete = false;
+        let trees = [tree];
+        let sizer = Sizer::new(&trees);
+        assert_eq!(
+            sizer.bytes_of(Path::new("/Users/dev/cubby")),
+            Sized::Dir(4_000)
+        );
+        assert_eq!(
+            sizer.bytes_of(Path::new("/Users/dev/.t3")),
+            Sized::Dir(10_000)
+        );
+        assert_eq!(
+            sizer.bytes_of(Path::new("/Users/dev/tcc-locked")),
+            Sized::Unsized
+        );
+        assert_eq!(sizer.bytes_of(Path::new("/Users/dev")), Sized::Unsized);
     }
 
     #[test]

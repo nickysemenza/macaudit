@@ -15,8 +15,19 @@ use macaudit::model::ScannerId;
 use macaudit::output;
 use macaudit::runner::{CommandRunner, RealCommandRunner};
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
+fn main() -> anyhow::Result<()> {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .max_blocking_threads(8)
+        .on_thread_start(|| {
+            macaudit::platform::qos::set_utility_qos();
+        })
+        .enable_all()
+        .build()?;
+    runtime.block_on(async_main())
+}
+
+async fn async_main() -> anyhow::Result<()> {
     let cli = Cli::parse();
     if std::env::var_os("RUST_LOG").is_some() {
         tracing_subscriber::fmt()

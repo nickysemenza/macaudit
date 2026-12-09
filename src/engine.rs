@@ -262,6 +262,10 @@ impl CommandRunner for RunCommandRunner {
         }
         result
     }
+
+    fn is_real(&self) -> bool {
+        self.inner.is_real()
+    }
 }
 
 pub struct ScannerManager {
@@ -448,6 +452,12 @@ impl ScannerManager {
             Mode::Real => match id {
                 ScannerId::Projects => Box::new(ProjectsScanner::new(self.bus.clone())),
                 ScannerId::AppStorage => Box::new(AppStorageScanner::new(self.bus.clone())),
+                ScannerId::TimeMachine => Box::new(
+                    crate::scan::time_machine::TimeMachineScanner::with_bus(self.bus.clone()),
+                ),
+                ScannerId::Runtimes => Box::new(crate::scan::runtimes::RuntimesScanner::with_bus(
+                    self.bus.clone(),
+                )),
                 _ => (registry::section(id).build)(),
             },
             Mode::Fake => Box::new(FakeScanner::for_section(id)),
@@ -459,7 +469,12 @@ impl ScannerManager {
             && (discovery_only
                 || !matches!(
                     scanner,
-                    ScannerId::Fs | ScannerId::Git | ScannerId::Projects | ScannerId::AppStorage
+                    ScannerId::Fs
+                        | ScannerId::Git
+                        | ScannerId::Projects
+                        | ScannerId::AppStorage
+                        | ScannerId::TimeMachine
+                        | ScannerId::Runtimes
                 )))
         .then(|| self.audit_slots.clone())
     }

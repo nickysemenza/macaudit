@@ -132,7 +132,12 @@ async fn run(
     // Everything below is synchronous CPU + small-file I/O over the
     // snapshots (lockfile parsing, plist reads, `lsof`), so it runs off the
     // async runtime. The snapshots are moved in; the ctx handles are Arcs.
-    let (paths, config, runner) = (ctx.paths.clone(), ctx.config.clone(), ctx.runner.clone());
+    let (paths, config, runner, token) = (
+        ctx.paths.clone(),
+        ctx.config.clone(),
+        ctx.runner.clone(),
+        ctx.token.clone(),
+    );
     let gen = ctx.gen;
     let set = tokio::task::spawn_blocking(move || -> anyhow::Result<FootprintSet> {
         let _materialization = crate::scan::walk::listing::MaterializationGuard::enter().map_err(
@@ -144,7 +149,8 @@ async fn run(
             .values()
             .flat_map(|s| s.dir_trees.iter().cloned())
             .collect();
-        let env = ResolveEnv::new(&paths, &config, &trees, &snapshots, runner.as_ref());
+        let env = ResolveEnv::new(&paths, &config, &trees, &snapshots, runner.as_ref())
+            .with_token(token);
         Ok(resolve_axis(axis, &env))
     })
     .await??;
@@ -180,26 +186,37 @@ fn resolve_axis(axis: Axis, env: &ResolveEnv<'_>) -> FootprintSet {
         Axis::Projects => {
             let index = projects::discovery::discover(env);
             let owners: Vec<Owner> = index.projects().iter().map(project_owner).collect();
-            let mut claims: Vec<Claim> = index
-                .projects()
-                .iter()
-                .flat_map(|p| projects::resolvers::all(p, env))
-                .collect();
+            let mut claims: Vec<Claim> = {
+                use rayon::prelude::*;
+                crate::scan::walk::aux_walk_pool().install(|| {
+                    index
+                        .projects()
+                        .par_iter()
+                        .flat_map(|p| projects::resolvers::all(p, env))
+                        .collect()
+                })
+            };
             claims.extend(projects::resolvers::all_baseline(env, &index));
             let mut set = accounting::account(claims, &owners, env, axis);
+            let proc_snapshot = projects::resolvers::ProcessSnapshot::capture(env);
+            let mut by_key: std::collections::HashMap<String, usize> = set
+                .footprints
+                .iter()
+                .enumerate()
+                .map(|(idx, fp)| (fp.owner.key.clone(), idx))
+                .collect();
             for project in index.projects() {
-                let Some(fp) = set
-                    .footprints
-                    .iter_mut()
-                    .find(|fp| fp.owner.key == project_owner(project).key)
-                else {
+                let key = project_owner(project).key;
+                let Some(&idx) = by_key.get(&key) else {
                     continue;
                 };
+                let fp = &mut set.footprints[idx];
                 fp.worktrees = project.worktrees.clone();
-                let (processes, ports) = projects::resolvers::processes_for(project, env);
+                let (processes, ports) = proc_snapshot.for_project(project);
                 fp.processes = processes;
                 fp.ports = ports;
             }
+            let _ = &mut by_key;
             set
         }
         Axis::AppStorage => {

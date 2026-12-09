@@ -25,10 +25,22 @@ const QUEUE_SLOT_BYTES: usize =
     std::mem::size_of::<RepoDiscovery>() + 4 * std::mem::size_of::<usize>();
 
 /// A git repository discovered by the filesystem walk. `root` is the repo's
-/// working-directory root (the parent of `.git`).
+/// working-directory root (the parent of `.git`). When the walk also descended
+/// into `.git` cleanly, `git_dir_size` carries its exact allocated bytes so
+/// `GitScanner` does not need a second directory walk.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RepoDiscovery {
     pub root: PathBuf,
+    pub git_dir_size: Option<u64>,
+}
+
+impl RepoDiscovery {
+    pub fn new(root: PathBuf) -> Self {
+        Self {
+            root,
+            git_dir_size: None,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -162,7 +174,7 @@ mod tests {
     fn discovery(capacity: usize) -> RepoDiscovery {
         let mut root = PathBuf::with_capacity(capacity);
         root.push("repo");
-        RepoDiscovery { root }
+        RepoDiscovery::new(root)
     }
 
     fn discovery_bytes(discovery: &RepoDiscovery) -> usize {

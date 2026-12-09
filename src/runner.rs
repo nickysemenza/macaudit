@@ -16,7 +16,7 @@ use async_trait::async_trait;
 use tokio_util::sync::CancellationToken;
 
 const MAX_OUTPUT_BYTES: usize = 32 * 1024 * 1024;
-const CAPTURE_RESERVATION_BYTES: usize = MAX_OUTPUT_BYTES * 2 + 64 * 1024 + 512;
+const DEFAULT_SUBPROCESS_CONCURRENCY: usize = 6;
 const MAX_ARGUMENT_BYTES: usize = 1024 * 1024;
 const MAX_ARGUMENTS: usize = 4096;
 
@@ -215,6 +215,13 @@ pub trait CommandRunner: Send + Sync {
         args: &[&str],
         token: &CancellationToken,
     ) -> anyhow::Result<CmdOutput>;
+
+    /// True when backed by the real OS host (as opposed to a unit-test mock
+    /// runner), allowing scanners to use direct `crate::platform` OS queries
+    /// in production while preserving mock-command test determinism.
+    fn is_real(&self) -> bool {
+        false
+    }
 }
 
 pub struct BoundedCommandRunner {
@@ -224,9 +231,13 @@ pub struct BoundedCommandRunner {
 
 impl BoundedCommandRunner {
     pub fn new(inner: Arc<dyn CommandRunner>) -> Self {
+        Self::with_limit(inner, DEFAULT_SUBPROCESS_CONCURRENCY)
+    }
+
+    pub fn with_limit(inner: Arc<dyn CommandRunner>, limit: usize) -> Self {
         Self {
             inner,
-            permits: tokio::sync::Semaphore::new(2),
+            permits: tokio::sync::Semaphore::new(limit.max(1)),
         }
     }
 }
@@ -273,6 +284,10 @@ impl CommandRunner for BoundedCommandRunner {
         );
         result
     }
+
+    fn is_real(&self) -> bool {
+        self.inner.is_real()
+    }
 }
 
 /// Real subprocess execution via tokio. Killed if the scan generation is cancelled.
@@ -293,10 +308,16 @@ impl CommandRunner for RealCommandRunner {
             token,
             MemoryBudget::shared(),
             PERMITS
-                .get_or_init(|| Arc::new(tokio::sync::Semaphore::new(2)))
+                .get_or_init(|| {
+                    Arc::new(tokio::sync::Semaphore::new(DEFAULT_SUBPROCESS_CONCURRENCY))
+                })
                 .clone(),
         )
         .await
+    }
+
+    fn is_real(&self) -> bool {
+        true
     }
 }
 
@@ -323,7 +344,6 @@ async fn run_supervised(
     );
 
     let arguments = argument_reservation(program, args, &budget)?;
-    let memory = Arc::new(budget.reserve(CAPTURE_RESERVATION_BYTES)?);
     let program = program.to_string();
     let args: Vec<String> = args
         .iter()
@@ -334,7 +354,7 @@ async fn run_supervised(
     tokio::spawn(async move {
         let _permit = permit;
         let _arguments = arguments;
-        execute_owned(program, args, token, memory).await
+        execute_owned(program, args, token, budget).await
     })
     .await?
 }
@@ -343,7 +363,7 @@ async fn execute_owned(
     program: String,
     args: Vec<String>,
     token: CancellationToken,
-    memory: Arc<Reservation>,
+    budget: Arc<MemoryBudget>,
 ) -> anyhow::Result<CmdOutput> {
     use tokio::process::Command;
     anyhow::ensure!(!token.is_cancelled(), CommandError::Cancelled);
@@ -383,8 +403,8 @@ async fn execute_owned(
     let result = {
         let capture = async {
             let (stdout, stderr) = tokio::try_join!(
-                capture_output(stdout, memory.clone(), total.clone()),
-                capture_output(stderr, memory.clone(), total.clone()),
+                capture_output(stdout, budget.clone(), total.clone()),
+                capture_output(stderr, budget.clone(), total.clone()),
             )?;
             let status = child.wait().await?;
             #[cfg(unix)]
@@ -427,10 +447,11 @@ async fn execute_owned(
 
 async fn capture_output(
     mut reader: impl tokio::io::AsyncRead + Unpin,
-    memory: Arc<Reservation>,
+    budget: Arc<MemoryBudget>,
     total: Arc<AtomicUsize>,
 ) -> anyhow::Result<CapturedBytes> {
     use tokio::io::AsyncReadExt;
+    let mut memory = budget.reserve(std::mem::size_of::<CommandBuffer>() + 256)?;
     let mut bytes = Vec::new();
     let mut buffer = [0u8; 16 * 1024];
     loop {
@@ -452,17 +473,18 @@ async fn capture_output(
                 Err(observed) => current = observed,
             }
         }
+        memory.grow(count)?;
         bytes
             .try_reserve_exact(count)
             .map_err(|_| InventoryError::ResourceLimit)?;
         bytes.extend_from_slice(&buffer[..count]);
     }
-    let decoded = decode_output(&bytes, &MemoryBudget::shared())?;
+    let decoded = decode_output(&bytes, &budget)?;
     Ok(CapturedBytes {
         data: Arc::new(CommandBuffer {
             bytes,
             decoded,
-            _memory: memory,
+            _memory: Arc::new(memory),
         }),
     })
 }
@@ -556,7 +578,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let sentinel = tmp.path().join("descendant-wrote");
         let pids = tmp.path().join("pids");
-        let budget = MemoryBudget::new(CAPTURE_RESERVATION_BYTES + 1024 * 1024);
+        let budget = MemoryBudget::new(4 * 1024 * 1024);
         let permits = Arc::new(tokio::sync::Semaphore::new(1));
         let token = CancellationToken::new();
         let task = tokio::spawn({
@@ -581,7 +603,7 @@ mod tests {
             .parse()
             .unwrap();
         assert_eq!(permits.available_permits(), 0);
-        assert!(budget.used() > MAX_OUTPUT_BYTES);
+        assert!(budget.used() > 0);
         if drop_future {
             task.abort();
             assert!(task.await.unwrap_err().is_cancelled());
@@ -736,9 +758,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn limits_concurrent_subprocesses_to_two() {
+    async fn limits_concurrent_subprocesses_to_configured_limit() {
         let inner = Arc::new(GatedRunner::new());
-        let runner = Arc::new(BoundedCommandRunner::new(inner.clone()));
+        let runner = Arc::new(BoundedCommandRunner::with_limit(inner.clone(), 2));
         let mut tasks = Vec::new();
         for _ in 0..6 {
             let runner = runner.clone();
@@ -767,7 +789,7 @@ mod tests {
     #[tokio::test]
     async fn cancellation_while_queued_does_not_launch_subprocess() {
         let inner = Arc::new(GatedRunner::new());
-        let runner = Arc::new(BoundedCommandRunner::new(inner.clone()));
+        let runner = Arc::new(BoundedCommandRunner::with_limit(inner.clone(), 2));
         let mut tasks = Vec::new();
         for _ in 0..2 {
             let runner = runner.clone();
@@ -842,10 +864,10 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn subprocess_requires_reallocation_peak_credit_before_spawning() {
+    async fn subprocess_requires_argument_credit_before_spawning() {
         let fixture = tempfile::tempdir().unwrap();
         let sentinel = fixture.path().join("spawned");
-        let budget = MemoryBudget::new(MAX_OUTPUT_BYTES + 1024 * 1024);
+        let budget = MemoryBudget::new(1024);
         let permits = Arc::new(tokio::sync::Semaphore::new(1));
         let error = run_supervised(
             "/bin/sh",
@@ -870,7 +892,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn capture_peak_credit_survives_until_the_last_output_clone_drops() {
-        let budget = MemoryBudget::new(CAPTURE_RESERVATION_BYTES + 1024 * 1024);
+        let budget = MemoryBudget::new(4 * 1024 * 1024);
         let permits = Arc::new(tokio::sync::Semaphore::new(1));
         let output = run_supervised(
             "/bin/sh",
@@ -884,43 +906,41 @@ mod tests {
         assert!(output.success());
         assert_eq!(output.stdout_str(), "output");
         assert_eq!(output.stderr_str(), "error");
-        assert_eq!(budget.used(), CAPTURE_RESERVATION_BYTES);
-        assert_eq!(permits.available_permits(), 1);
         let retained_bytes = budget.used();
+        assert!(retained_bytes > 0);
+        assert!(retained_bytes < 4096);
+        assert_eq!(permits.available_permits(), 1);
         let cloned = output.stdout.clone();
         assert_eq!(cloned.as_ptr(), output.stdout.as_ptr());
         drop(output);
-        assert_eq!(budget.used(), retained_bytes);
+        assert!(budget.used() > 0 && budget.used() < retained_bytes);
         drop(cloned);
         assert_eq!(budget.used(), 0);
     }
 
     #[tokio::test]
     async fn capture_accepts_the_exact_shared_output_limit() {
-        let budget = MemoryBudget::new(CAPTURE_RESERVATION_BYTES);
-        let memory = Arc::new(budget.reserve(CAPTURE_RESERVATION_BYTES).unwrap());
+        let budget = MemoryBudget::new(4096);
         let total = Arc::new(AtomicUsize::new(MAX_OUTPUT_BYTES - 1));
-        let output = capture_output(&b"x"[..], memory.clone(), total.clone())
+        let output = capture_output(&b"x"[..], budget.clone(), total.clone())
             .await
             .unwrap();
         assert_eq!(&*output, b"x");
         assert_eq!(total.load(Ordering::Acquire), MAX_OUTPUT_BYTES);
-        let error = capture_output(&b"y"[..], memory.clone(), total)
+        let error = capture_output(&b"y"[..], budget.clone(), total)
             .await
             .unwrap_err();
         assert!(is_resource_limit(&error));
-        drop(memory);
-        assert_eq!(budget.used(), CAPTURE_RESERVATION_BYTES);
+        assert!(budget.used() > 0);
         drop(output);
         assert_eq!(budget.used(), 0);
     }
 
     #[tokio::test]
     async fn oversized_pipe_output_fails_without_materializing_more_than_cap() {
-        let budget = MemoryBudget::new(MAX_OUTPUT_BYTES + 128);
-        let memory = Arc::new(budget.reserve(MAX_OUTPUT_BYTES + 128).unwrap());
+        let budget = MemoryBudget::new(4096);
         let total = Arc::new(AtomicUsize::new(MAX_OUTPUT_BYTES - 1));
-        let error = capture_output(&b"too large"[..], memory, total)
+        let error = capture_output(&b"too large"[..], budget.clone(), total)
             .await
             .unwrap_err();
         assert!(error.downcast_ref::<InventoryError>().is_some());
@@ -929,18 +949,16 @@ mod tests {
 
     #[tokio::test]
     async fn output_clone_keeps_reservation_without_cloning_payload() {
-        let budget = MemoryBudget::new(1024);
-        let output = capture_output(
-            &b"hello"[..],
-            Arc::new(budget.reserve(1024).unwrap()),
-            Arc::new(AtomicUsize::new(0)),
-        )
-        .await
-        .unwrap();
+        let budget = MemoryBudget::new(4096);
+        let output = capture_output(&b"hello"[..], budget.clone(), Arc::new(AtomicUsize::new(0)))
+            .await
+            .unwrap();
+        let reserved = budget.used();
+        assert!(reserved >= 5);
         let cloned = output.clone();
         assert_eq!(output.as_ptr(), cloned.as_ptr());
         drop(output);
-        assert_eq!(budget.used(), 1024);
+        assert_eq!(budget.used(), reserved);
         drop(cloned);
         assert_eq!(budget.used(), 0);
     }

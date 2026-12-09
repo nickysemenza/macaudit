@@ -418,6 +418,11 @@ impl AuditStore {
 
         let rt = Arc::new(
             tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(4)
+                .max_blocking_threads(8)
+                .on_thread_start(|| {
+                    macaudit::platform::qos::set_utility_qos();
+                })
                 .enable_all()
                 .build()?,
         );

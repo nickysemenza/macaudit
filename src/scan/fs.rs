@@ -250,6 +250,16 @@ impl FsVisitor {
         }
     }
 
+    fn send_repo(&self, root: PathBuf, git_dir_size: Option<u64>) {
+        if let Some(tx) = self.repo_tx.as_ref() {
+            if tx.send(RepoDiscovery { root, git_dir_size }).is_err() && !self.token.is_cancelled()
+            {
+                self.resource_limited
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+    }
+
     fn emit(&self, f: Finding) {
         let _ = self.runtime.block_on(deliver_event(
             &self.tx,
@@ -354,24 +364,16 @@ impl Visitor for FsVisitor {
         }
         // A repository root — feed GitScanner. Its internals count toward
         // sizes (packfiles are real bytes) but are never loose large files.
+        // In full walks we defer the `RepoDiscovery` send to `on_dir_done` so
+        // it carries `.git`'s exact allocated size and GitScanner avoids a
+        // duplicate walk; in discovery-only mode `.git` is skipped so we send
+        // immediately.
         if name == ".git" {
-            if let Some(tx) = self.repo_tx.as_ref() {
-                if tx
-                    .send(RepoDiscovery {
-                        root: parent.to_path_buf(),
-                    })
-                    .is_err()
-                    && !self.token.is_cancelled()
-                {
-                    self.resource_limited
-                        .store(true, std::sync::atomic::Ordering::Relaxed);
-                }
+            if self.discovery_only {
+                self.send_repo(parent.to_path_buf(), None);
+                return DirAction::Skip;
             }
-            return if self.discovery_only {
-                DirAction::Skip
-            } else {
-                DirAction::Descend(flags | IN_GIT | Flags::NOT_LOOSE)
-            };
+            return DirAction::Descend(flags | IN_GIT | Flags::NOT_LOOSE);
         }
         // A macOS package (app, project, Photos/Music library, VM bundle) is
         // opaque: nothing inside it is a loose file or a project of its own.
@@ -414,9 +416,22 @@ impl Visitor for FsVisitor {
         DirAction::Descend(flags)
     }
 
-    fn on_dir_done(&self, dir: &Path, _node: &DirNode, _flags: Flags) {
+    fn on_dir_done(&self, dir: &Path, node: &DirNode, flags: Flags) {
         if self.token.is_cancelled() {
             return;
+        }
+        if flags.contains(IN_GIT)
+            && !self.discovery_only
+            && dir.file_name().is_some_and(|n| n == ".git")
+            && dir
+                .parent()
+                .is_some_and(|p| !p.components().any(|c| c.as_os_str() == ".git"))
+        {
+            if let Some(repo_root) = dir.parent() {
+                let git_dir_size =
+                    (node.errors == 0 && node.partial_flags == 0).then_some(node.alloc);
+                self.send_repo(repo_root.to_path_buf(), git_dir_size);
+            }
         }
         // pnpm-linked node_modules are re-measured after the walk (per-tree
         // hard-link accounting); everything else streams out right here.
@@ -794,12 +809,44 @@ fn derive_from_trees(
         return;
     }
 
+    let mut pnpm_artifacts: Vec<(&PathBuf, &Hit)> = Vec::new();
     for (path, hit) in &detected.artifacts {
         if cancelled() {
             return;
         }
         if hit.ctx.pnpm_store.is_some() {
-            let size = du_blocks_shared(path, &cancelled);
+            pnpm_artifacts.push((path, hit));
+        } else if let Some(node) = find_node(&trees, path) {
+            let complete = find_complete_node(&trees, path).is_some();
+            send(artifact_finding(
+                path,
+                &hit.label,
+                hit.last_used,
+                hit.stale,
+                complete.then_some(node.alloc),
+                &hit.ctx,
+                None,
+            ));
+        }
+    }
+    if !pnpm_artifacts.is_empty() && !cancelled() {
+        use rayon::prelude::*;
+        let measured: Vec<_> = walk::filesystem_pool().install(|| {
+            pnpm_artifacts
+                .into_par_iter()
+                .filter_map(|(path, hit)| {
+                    if cancelled() {
+                        return None;
+                    }
+                    let size = du_blocks_shared(path, &cancelled);
+                    if cancelled() {
+                        return None;
+                    }
+                    Some((path, hit, size))
+                })
+                .collect()
+        });
+        for (path, hit, size) in measured {
             if cancelled() {
                 return;
             }
@@ -812,20 +859,6 @@ fn derive_from_trees(
                 &hit.ctx,
                 Some(size.externally_linked),
             ));
-        } else if let Some(node) = find_node(&trees, path) {
-            let complete = trees
-                .iter()
-                .find(|tree| path.starts_with(&tree.root))
-                .is_some_and(|tree| tree.complete);
-            send(artifact_finding(
-                path,
-                &hit.label,
-                hit.last_used,
-                hit.stale,
-                complete.then_some(node.alloc),
-                &hit.ctx,
-                None,
-            ));
         }
     }
 
@@ -835,10 +868,7 @@ fn derive_from_trees(
         }
         if let Some(node) = find_node(&trees, path) {
             if node.alloc > threshold {
-                let complete = trees
-                    .iter()
-                    .find(|tree| path.starts_with(&tree.root))
-                    .is_some_and(|tree| tree.complete);
+                let complete = find_complete_node(&trees, path).is_some();
                 send(large_package_finding(
                     path,
                     label,
@@ -861,6 +891,18 @@ fn find_node<'a>(
         .iter()
         .find(|t| path.starts_with(&t.root))
         .and_then(|t| t.node.find(&t.root, path))
+}
+
+/// The node for `path` only when its owning walk finished cleanly and this
+/// specific subtree had no errors, exclusions, or dataless stubs.
+fn find_complete_node<'a>(
+    trees: &'a [Arc<DirTree>],
+    path: &Path,
+) -> Option<crate::inventory::DirectoryRef<'a>> {
+    trees
+        .iter()
+        .find(|t| path.starts_with(&t.root))
+        .and_then(|t| t.complete_node(path))
 }
 
 /// Why a category's folders can be unreadable — decides the coverage hint.
@@ -980,12 +1022,9 @@ fn size_disk_categories(
             .unwrap_or_else(|| paths.expand(category.rel));
         let entries = files + dirs;
         let complete = errors == 0
-            && covered_roots.iter().all(|covered_root| {
-                trees
-                    .iter()
-                    .filter(|tree| covered_root.starts_with(&tree.root))
-                    .all(|tree| tree.complete)
-            });
+            && covered_roots
+                .iter()
+                .all(|covered_root| find_complete_node(trees, covered_root).is_some());
         let coverage = if complete {
             format!("Measured allocation: {files} unique files in {dirs} folders; APFS shared extents are not deduplicated.")
         } else {
@@ -1604,10 +1643,7 @@ fn size_fixed_paths_guarded(
                 let mut selection_memory = budget.reserve(0).map_err(|_| resource_error())?;
                 let mut selected = 0usize;
                 if let Some(node) = find_node(trees, &root) {
-                    let complete = trees
-                        .iter()
-                        .find(|tree| root.starts_with(&tree.root))
-                        .is_some_and(|tree| tree.complete);
+                    let complete = find_complete_node(trees, &root).is_some();
                     for child in node.children() {
                         if cancelled() {
                             return Ok(());
@@ -1620,11 +1656,13 @@ fn size_fixed_paths_guarded(
                             .ok_or_else(resource_error)?;
                         charge_selection(&mut selection_memory, &mut selected, entry_limit, bytes)?;
                         let child_path = child_path(&root, child.raw_name())?;
+                        let child_complete =
+                            complete || find_complete_node(trees, &child_path).is_some();
                         send(fixed_finding(
                             &child_path,
                             target.kind,
                             &target.remedy,
-                            complete.then_some(child.alloc),
+                            child_complete.then_some(child.alloc),
                         ));
                     }
                     if !complete {
@@ -1667,11 +1705,7 @@ fn size_fixed_paths_guarded(
                 }
             } else {
                 let size = match find_node(trees, &root) {
-                    Some(node) => trees
-                        .iter()
-                        .find(|tree| root.starts_with(&tree.root))
-                        .is_some_and(|tree| tree.complete)
-                        .then_some(node.alloc),
+                    Some(node) => find_complete_node(trees, &root).map(|_| node.alloc),
                     None => {
                         let size = du_blocks_shared(&root, cancelled);
                         size.complete.then_some(size.bytes)

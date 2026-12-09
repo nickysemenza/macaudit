@@ -14,10 +14,15 @@
 //! honest per-tree number.)
 
 use std::collections::HashSet;
+use std::ffi::OsStr;
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Instant;
 
-use super::walk::{self, NoVisitor, WalkOptions};
+use crate::inventory::DirectoryRef;
+
+use super::walk::{self, DirTree, NoVisitor, WalkOptions};
 
 /// Result from a deliberately bounded directory measurement. `complete` is
 /// false when a scan was cancelled, exceeded its entry cap, or hit its shared
@@ -125,6 +130,107 @@ fn size(root: &Path, opts: WalkOptions, cancelled: &(dyn Fn() -> bool + Sync)) -
         bytes: r.root.alloc,
         entries: r.entries,
         complete,
+    }
+}
+
+/// Look up `path`'s allocated size directly in finished `DirTree`s (avoiding
+/// a redundant filesystem walk). When `skip` is provided (e.g. a Time Machine
+/// hub walk minus its excluded descendants), subtracts skipped descendants by
+/// traversing only the ancestor chain in memory.
+pub fn size_from_trees(
+    trees: &[Arc<DirTree>],
+    path: &Path,
+    skip: Option<&HashSet<PathBuf>>,
+    allow_partial: bool,
+) -> Option<BoundedSize> {
+    let skip = skip.filter(|s| !s.is_empty());
+    for tree in trees {
+        if tree.was_cut_short() {
+            continue;
+        }
+        let Some(node) = tree.node.find(&tree.root, path) else {
+            continue;
+        };
+        if let Some(skip_set) = skip {
+            let mut bytes = 0u64;
+            let mut entries = 0u64;
+            let mut complete = true;
+            accumulate_excluding(
+                node,
+                path,
+                skip_set,
+                &mut bytes,
+                &mut entries,
+                &mut complete,
+            );
+            if complete || allow_partial {
+                return Some(BoundedSize {
+                    bytes,
+                    entries,
+                    complete,
+                });
+            }
+            continue;
+        }
+        let complete = node.errors == 0 && node.partial_flags == 0;
+        if complete || allow_partial {
+            return Some(BoundedSize {
+                bytes: node.alloc,
+                entries: node.files.saturating_add(node.dirs),
+                complete,
+            });
+        }
+    }
+    None
+}
+
+fn accumulate_excluding(
+    node: DirectoryRef<'_>,
+    path: &Path,
+    skip: &HashSet<PathBuf>,
+    bytes: &mut u64,
+    entries: &mut u64,
+    complete: &mut bool,
+) {
+    let has_skipped_descendant = skip
+        .iter()
+        .any(|s| s.starts_with(path) && s.as_path() != path);
+    if !has_skipped_descendant {
+        *bytes = bytes.saturating_add(node.alloc);
+        *entries = entries.saturating_add(node.files.saturating_add(node.dirs));
+        if node.errors > 0 || node.partial_flags != 0 {
+            *complete = false;
+        }
+        return;
+    }
+
+    // Add direct files inside `node` (its totals minus direct children's totals).
+    let mut children_alloc = 0u64;
+    let mut children_files = 0u64;
+    let mut children_dirs = 0u64;
+    let mut children_errors = 0u64;
+    for child in node.children() {
+        children_alloc = children_alloc.saturating_add(child.alloc);
+        children_files = children_files.saturating_add(child.files);
+        children_dirs = children_dirs.saturating_add(1u64.saturating_add(child.dirs));
+        children_errors = children_errors.saturating_add(child.errors);
+    }
+    let own_alloc = node.alloc.saturating_sub(children_alloc);
+    let own_files = node.files.saturating_sub(children_files);
+    let own_errors = node.errors.saturating_sub(children_errors);
+    *bytes = bytes.saturating_add(own_alloc);
+    *entries = entries.saturating_add(own_files);
+    if own_errors > 0 {
+        *complete = false;
+    }
+
+    for child in node.children() {
+        let child_path = path.join(OsStr::from_bytes(child.raw_name()));
+        if skip.contains(&child_path) {
+            continue;
+        }
+        *entries = entries.saturating_add(1);
+        accumulate_excluding(child, &child_path, skip, bytes, entries, complete);
     }
 }
 
@@ -271,5 +377,53 @@ mod tests {
             s.bytes,
             du_blocks(&tmp.path().join("node_modules"), &|| false)
         );
+    }
+
+    #[test]
+    fn size_from_trees_measures_direct_and_excluded_subtrees_in_memory() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("keep/sub")).unwrap();
+        std::fs::create_dir_all(root.join("skip_me")).unwrap();
+        std::fs::create_dir_all(root.join("hub/keep_child")).unwrap();
+        std::fs::create_dir_all(root.join("hub/skip_child")).unwrap();
+        std::fs::write(root.join("top.bin"), vec![1u8; 4096]).unwrap();
+        std::fs::write(root.join("keep/sub/a.bin"), vec![1u8; 8192]).unwrap();
+        std::fs::write(root.join("skip_me/b.bin"), vec![1u8; 16384]).unwrap();
+        std::fs::write(root.join("hub/keep_child/c.bin"), vec![1u8; 4096]).unwrap();
+        std::fs::write(root.join("hub/skip_child/d.bin"), vec![1u8; 32768]).unwrap();
+
+        let started = Instant::now();
+        let walk_res = walk::walk(
+            root,
+            WalkOptions {
+                keep_tree: false,
+                keep_inventory: true,
+                ..WalkOptions::default()
+            },
+            &NoVisitor,
+            None,
+            &|| false,
+        );
+        let tree = Arc::new(DirTree::from_result(root.to_path_buf(), walk_res, started));
+        let trees = [tree];
+
+        let direct = size_from_trees(&trees, &root.join("keep"), None, false).expect("direct hit");
+        assert!(direct.complete);
+        assert_eq!(direct.bytes, du_blocks(&root.join("keep"), &|| false));
+
+        let skip: HashSet<PathBuf> = [root.join("skip_me"), root.join("hub/skip_child")]
+            .into_iter()
+            .collect();
+        let excluded = size_from_trees(&trees, root, Some(&skip), false).expect("hub hit");
+        let expected = du_blocks_bounded_except(
+            root,
+            &skip,
+            10_000,
+            Instant::now() + Duration::from_secs(10),
+            &|| false,
+        );
+        assert!(excluded.complete);
+        assert_eq!(excluded.bytes, expected.bytes);
     }
 }

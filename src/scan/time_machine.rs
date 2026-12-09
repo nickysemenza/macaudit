@@ -70,6 +70,9 @@ pub struct TimeMachineScanner {
     pub system_root: PathBuf,
     /// Mount point passed to `diskutil info` for the Data volume.
     pub data_mount: String,
+    /// Optional `ScanBus` used to reuse `FsScanner`'s `DirTree`s instead of
+    /// re-walking home directories.
+    pub bus: Option<Arc<crate::attribution::bus::ScanBus>>,
 }
 
 impl Default for TimeMachineScanner {
@@ -79,7 +82,28 @@ impl Default for TimeMachineScanner {
             volumes_dir: PathBuf::from("/Volumes"),
             system_root: PathBuf::from("/"),
             data_mount: "/System/Volumes/Data".to_string(),
+            bus: None,
         }
+    }
+}
+
+impl TimeMachineScanner {
+    pub fn with_bus(bus: Arc<crate::attribution::bus::ScanBus>) -> Self {
+        Self {
+            bus: Some(bus),
+            ..Self::default()
+        }
+    }
+
+    async fn fs_trees(&self, ctx: &ScanCtx) -> Vec<Arc<crate::scan::walk::DirTree>> {
+        let Some(bus) = &self.bus else {
+            return Vec::new();
+        };
+        let snapshots = bus.wait_for(&[ScannerId::Fs], ctx.gen, &ctx.token).await;
+        snapshots
+            .get(&ScannerId::Fs)
+            .map(|snap| snap.dir_trees.clone())
+            .unwrap_or_default()
     }
 }
 
@@ -171,7 +195,17 @@ impl Scanner for TimeMachineScanner {
                 // tmutil itself is unavailable: still size the configured
                 // exclusions, but the estimate and suggestions need isexcluded.
                 ctx.emit(estimate_unavailable_finding(&home)).await;
-                run_sizing(&ctx, jobs, None, &home, quota_bytes, data_used_bytes).await;
+                let fs_trees = self.fs_trees(&ctx).await;
+                run_sizing(
+                    &ctx,
+                    jobs,
+                    None,
+                    &home,
+                    quota_bytes,
+                    data_used_bytes,
+                    fs_trees,
+                )
+                .await;
                 ctx.progress("done", 6, Some(6)).await;
                 return Ok(());
             }
@@ -210,6 +244,7 @@ impl Scanner for TimeMachineScanner {
 
         // 5. Size everything once, streaming re-emits.
         ctx.progress("measuring backup set", 4, Some(6)).await;
+        let fs_trees = self.fs_trees(&ctx).await;
         run_sizing(
             &ctx,
             jobs,
@@ -217,6 +252,7 @@ impl Scanner for TimeMachineScanner {
             &home,
             quota_bytes,
             data_used_bytes,
+            fs_trees,
         )
         .await;
         ctx.progress("done", 6, Some(6)).await;
@@ -1442,6 +1478,7 @@ struct SizingShared {
     gen: u64,
     token: tokio_util::sync::CancellationToken,
     home: PathBuf,
+    fs_trees: Vec<Arc<crate::scan::walk::DirTree>>,
     cache: SizeSnapshot,
     measurements: SizeCache,
     totals: Mutex<EstimateTotals>,
@@ -1483,6 +1520,23 @@ impl SizingShared {
                 bytes: c.size,
                 complete: true,
                 cached: true,
+                ..Measured::default()
+            });
+        }
+        if let Some(b) = crate::scan::sizing::size_from_trees(&self.fs_trees, path, skip, true) {
+            if self.cancelled() {
+                return None;
+            }
+            if b.complete && b.bytes > 0 {
+                let _ = self
+                    .measurements
+                    .clone()
+                    .upsert_batch(&[(cache_key, CachedSize { size: b.bytes })]);
+            }
+            return Some(Measured {
+                bytes: b.bytes,
+                entries: b.entries,
+                complete: b.complete,
                 ..Measured::default()
             });
         }
@@ -1596,6 +1650,7 @@ async fn run_sizing(
     home: &Path,
     quota_bytes: Option<u64>,
     data_used_bytes: Option<u64>,
+    fs_trees: Vec<Arc<crate::scan::walk::DirTree>>,
 ) {
     let tm_cfg = &ctx.config.time_machine;
     let cache_load = ctx.paths.size_cache.clone();
@@ -1609,6 +1664,7 @@ async fn run_sizing(
         gen: ctx.gen,
         token: ctx.token.clone(),
         home: home.to_path_buf(),
+        fs_trees,
         cache,
         measurements: ctx.paths.size_cache.clone(),
         totals: Mutex::new(EstimateTotals::default()),
@@ -1633,15 +1689,17 @@ async fn run_sizing(
         let shared = shared.clone();
         tokio::task::spawn_blocking(move || {
             use rayon::iter::{IntoParallelIterator, ParallelIterator};
-            for (i, phase) in [small, hubs].into_iter().enumerate() {
-                if i > 0 {
-                    *shared.deadline.lock().unwrap() =
-                        Instant::now() + Duration::from_secs(shared.budget_secs.max(1));
+            crate::scan::walk::filesystem_pool().install(|| {
+                for (i, phase) in [small, hubs].into_iter().enumerate() {
+                    if i > 0 {
+                        *shared.deadline.lock().unwrap() =
+                            Instant::now() + Duration::from_secs(shared.budget_secs.max(1));
+                    }
+                    phase
+                        .into_par_iter()
+                        .for_each(|(path, roles)| shared.size_job(&path, &roles));
                 }
-                phase
-                    .into_par_iter()
-                    .for_each(|(path, roles)| shared.size_job(&path, &roles));
-            }
+            });
         })
     };
     let _ = worker.await;
@@ -2119,6 +2177,7 @@ com.apple.TimeMachine.2024-06-15-093015.local
             gen: 1,
             token: tokio_util::sync::CancellationToken::new(),
             home: PathBuf::from("/unused"),
+            fs_trees: Vec::new(),
             cache: cache.load_all().unwrap(),
             measurements: cache,
             totals: Mutex::new(EstimateTotals::default()),
@@ -2464,6 +2523,7 @@ com.apple.TimeMachine.2024-06-15-093015.local
             volumes_dir: tmp.path().join("Volumes"),
             system_root: root,
             data_mount: "/nowhere".to_string(),
+            bus: None,
         };
         let (tx, mut rx) = tokio::sync::mpsc::channel(256);
         let ctx = ctx_with(MockCommandRunner::new(), &home, tx);
@@ -2579,6 +2639,7 @@ com.apple.TimeMachine.2024-06-15-093015.local
             volumes_dir: tmp.path().join("Volumes"),
             system_root: root.clone(),
             data_mount: "/nowhere".to_string(),
+            bus: None,
         };
         let (tx, mut rx) = tokio::sync::mpsc::channel(1024);
         let ctx = ctx_with(mock, &home, tx);

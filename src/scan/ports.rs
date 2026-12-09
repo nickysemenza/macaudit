@@ -151,10 +151,15 @@ fn parse_listener_line(line: &str) -> Option<Listener> {
     })
 }
 
-/// Best-effort resolution of a pid's full executable path via `ps -o comm=`.
-/// Returns `None` if the lookup fails or is empty — the caller then simply
-/// omits the RevealInFinder remedy.
+/// Best-effort resolution of a pid's full executable path — direct via
+/// `libproc::proc_pidpath` in production (falling back to `ps -o comm=` if
+/// unavailable, e.g. root-owned daemons or unit-test mocks).
 async fn resolve_binary_path(ctx: &ScanCtx, pid: u32) -> Option<String> {
+    if ctx.runner.is_real() {
+        if let Some(path) = crate::platform::proc::executable_path(pid) {
+            return Some(path);
+        }
+    }
     let pid_str = pid.to_string();
     let out = ctx
         .runner
