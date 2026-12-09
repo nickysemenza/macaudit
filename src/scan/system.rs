@@ -30,13 +30,38 @@ impl Scanner for SystemScanner {
     async fn scan(&self, ctx: ScanCtx) -> anyhow::Result<()> {
         ctx.progress("sampling host health", 0, Some(5)).await;
 
-        let load = command(&ctx, "sysctl", &["-n", "vm.loadavg"]).await;
-        let cpu_count = command(&ctx, "sysctl", &["-n", "hw.ncpu"]).await;
-        if let Some(values) = load.as_deref().and_then(parse_loadavg) {
-            let cores = cpu_count
-                .as_deref()
-                .and_then(|s| s.trim().parse::<u64>().ok())
-                .unwrap_or(0);
+        let (load_values, cores) = if ctx.runner.is_real() {
+            let load = crate::platform::host::loadavg();
+            let cores = crate::platform::host::ncpu();
+            (
+                match load {
+                    Some(v) => Some(v),
+                    None => command(&ctx, "sysctl", &["-n", "vm.loadavg"])
+                        .await
+                        .as_deref()
+                        .and_then(parse_loadavg),
+                },
+                match cores {
+                    Some(c) => c,
+                    None => command(&ctx, "sysctl", &["-n", "hw.ncpu"])
+                        .await
+                        .as_deref()
+                        .and_then(|s| s.trim().parse::<u64>().ok())
+                        .unwrap_or(0),
+                },
+            )
+        } else {
+            let load = command(&ctx, "sysctl", &["-n", "vm.loadavg"]).await;
+            let cpu_count = command(&ctx, "sysctl", &["-n", "hw.ncpu"]).await;
+            (
+                load.as_deref().and_then(parse_loadavg),
+                cpu_count
+                    .as_deref()
+                    .and_then(|s| s.trim().parse::<u64>().ok())
+                    .unwrap_or(0),
+            )
+        };
+        if let Some(values) = load_values {
             let severity = if cores > 0 && values[0] > cores as f64 {
                 Severity::Warning
             } else if cores > 0 && values[0] > cores as f64 * 0.75 {
@@ -61,13 +86,42 @@ impl Scanner for SystemScanner {
         }
         ctx.progress("sampling memory", 1, Some(5)).await;
 
-        let mem_size = command(&ctx, "sysctl", &["-n", "hw.memsize"]).await;
-        let vm_stat = command(&ctx, "vm_stat", &[]).await;
+        let (total_mem, vm_memory) = if ctx.runner.is_real() {
+            let total = match crate::platform::host::memsize() {
+                Some(v) => Some(v),
+                None => command(&ctx, "sysctl", &["-n", "hw.memsize"])
+                    .await
+                    .as_deref()
+                    .and_then(|s| s.trim().parse::<u64>().ok()),
+            };
+            let vm = match crate::platform::host::vm_stats() {
+                Some(s) => Some(VmStat {
+                    page_size: s.page_size,
+                    active: s.active,
+                    inactive: s.inactive,
+                    speculative: s.speculative,
+                    wired: s.wired,
+                    compressed: s.compressed,
+                }),
+                None => command(&ctx, "vm_stat", &[])
+                    .await
+                    .as_deref()
+                    .and_then(parse_vm_stat),
+            };
+            (total, vm)
+        } else {
+            let mem_size = command(&ctx, "sysctl", &["-n", "hw.memsize"]).await;
+            let vm_stat = command(&ctx, "vm_stat", &[]).await;
+            (
+                mem_size
+                    .as_deref()
+                    .and_then(|s| s.trim().parse::<u64>().ok()),
+                vm_stat.as_deref().and_then(parse_vm_stat),
+            )
+        };
         let memory_pressure = command(&ctx, "memory_pressure", &["-Q"]).await;
-        if let Some(memory) = vm_stat.as_deref().and_then(parse_vm_stat) {
-            let total = mem_size
-                .as_deref()
-                .and_then(|s| s.trim().parse::<u64>().ok());
+        if let Some(memory) = vm_memory {
+            let total = total_mem;
             let used = (memory.wired + memory.active + memory.inactive + memory.speculative)
                 .saturating_mul(memory.page_size);
             let compressed = memory.compressed.saturating_mul(memory.page_size);
@@ -100,8 +154,24 @@ impl Scanner for SystemScanner {
             .await;
         }
 
-        let swap = command(&ctx, "sysctl", &["-n", "vm.swapusage"]).await;
-        if let Some(swap) = swap.as_deref().and_then(parse_swapusage) {
+        let swap_usage = if ctx.runner.is_real() {
+            match crate::platform::host::swapusage() {
+                Some(s) => Some(SwapUsage {
+                    total: s.total,
+                    used: s.used,
+                }),
+                None => command(&ctx, "sysctl", &["-n", "vm.swapusage"])
+                    .await
+                    .as_deref()
+                    .and_then(parse_swapusage),
+            }
+        } else {
+            command(&ctx, "sysctl", &["-n", "vm.swapusage"])
+                .await
+                .as_deref()
+                .and_then(parse_swapusage)
+        };
+        if let Some(swap) = swap_usage {
             let severity = if swap.total > 0 && swap.used as f64 / swap.total as f64 >= 0.75 {
                 Severity::Warning
             } else if swap.used > 0 {

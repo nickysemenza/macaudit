@@ -136,11 +136,34 @@ fn lookup(env: &ResolveEnv<'_>, app_path: &Path, cache: &SizeCache) -> Option<Sh
     let _path_memory = budget
         .reserve(app_path.as_os_str().len().checked_mul(3)?.checked_add(64)?)
         .ok()?;
-    let path_str = app_path.to_string_lossy().into_owned();
-    let xml = env.run_blocking(
-        "codesign",
-        &["-d", "--entitlements", "-", "--xml", &path_str],
-    )?;
+    let xml = if env.is_real_runner() {
+        match crate::platform::codesign::read_entitlements_xml(app_path) {
+            crate::platform::codesign::EntitlementsRead::Xml(bytes) => bytes,
+            crate::platform::codesign::EntitlementsRead::None => {
+                cache.put_entitlements(app_path, 0, &[]).ok()?;
+                return cache
+                    .get_entitlements(app_path, 0)
+                    .ok()
+                    .flatten()
+                    .map(|cached| cached.app_groups);
+            }
+            crate::platform::codesign::EntitlementsRead::Unsupported => {
+                let path_str = app_path.to_string_lossy().into_owned();
+                env.run_blocking(
+                    "codesign",
+                    &["-d", "--entitlements", "-", "--xml", &path_str],
+                )?
+                .to_vec()
+            }
+        }
+    } else {
+        let path_str = app_path.to_string_lossy().into_owned();
+        env.run_blocking(
+            "codesign",
+            &["-d", "--entitlements", "-", "--xml", &path_str],
+        )?
+        .to_vec()
+    };
     let _parse_memory = budget
         .reserve(xml.len().checked_mul(16)?.checked_add(8192)?)
         .ok()?;

@@ -14,6 +14,10 @@ use crate::scan::walk::{DirNode, DirNodeSummary};
 pub const DEFAULT_MEMORY_LIMIT: usize = 1024 * 1024 * 1024;
 pub const MAX_PAGE_ROWS: usize = 500;
 pub const MAX_SEARCH_MATCHES: usize = 1000;
+/// Subtree contains at least one excluded descendant directory.
+pub const PARTIAL_EXCLUDED: u8 = 1 << 0;
+/// Subtree contains at least one dataless (unmaterialized cloud) entry.
+pub const PARTIAL_DATALESS: u8 = 1 << 1;
 const NONE: u32 = u32::MAX;
 const MAX_RETAINED_QUERIES: usize = 8;
 
@@ -239,6 +243,7 @@ pub struct DirectoryRecord {
     next_sibling: u32,
     name_start: u32,
     name_len: u32,
+    pub partial_flags: u8,
 }
 
 #[derive(Debug)]
@@ -290,14 +295,20 @@ impl DiskInventory {
             return Err(InventoryError::ResourceLimit);
         }
         if self.nodes.len() == self.nodes.capacity() {
-            grow_arena(&mut self.nodes, 4096, &mut self.memory)?;
+            let preferred = self.nodes.capacity().clamp(4096, 131_072);
+            if grow_arena(&mut self.nodes, preferred, &mut self.memory).is_err() {
+                grow_arena(&mut self.nodes, 4096, &mut self.memory)?;
+            }
         }
         let missing = raw
             .len()
             .saturating_sub(self.names.capacity() - self.names.len());
         if missing > 0 {
-            let additional = missing.max(64 * 1024);
-            grow_arena(&mut self.names, additional, &mut self.memory)?;
+            let min_additional = missing.max(64 * 1024);
+            let preferred = min_additional.max(self.names.capacity().min(4 * 1024 * 1024));
+            if grow_arena(&mut self.names, preferred, &mut self.memory).is_err() {
+                grow_arena(&mut self.names, min_additional, &mut self.memory)?;
+            }
         }
         let next_sibling = parent
             .map(|parent| self.nodes[parent.0 as usize].first_child)
@@ -341,6 +352,7 @@ impl DiskInventory {
         record.files = node.files;
         record.dirs = node.dirs;
         record.errors = node.errors;
+        record.partial_flags = node.partial_flags;
     }
 
     pub fn update_rollup(&mut self, id: DirId, node: &DirNode) {
@@ -353,12 +365,14 @@ impl DiskInventory {
             previous.files,
             previous.dirs,
             previous.errors,
+            previous.partial_flags,
         ) != (
             node.alloc,
             node.apparent,
             node.files,
             node.dirs,
             node.errors,
+            node.partial_flags,
         );
         while parent != NONE {
             let record = &mut self.nodes[parent as usize];
@@ -382,6 +396,7 @@ impl DiskInventory {
                 .errors
                 .saturating_sub(previous.errors)
                 .saturating_add(node.errors);
+            record.partial_flags |= node.partial_flags;
             if changed {
                 record.revision = record.revision.wrapping_add(1);
             }
@@ -408,6 +423,7 @@ impl DiskInventory {
                     files: source.files,
                     dirs: source.dirs,
                     errors: source.errors,
+                    partial_flags: source.partial_flags,
                     ..DirNode::default()
                 },
             );
@@ -454,9 +470,24 @@ impl DiskInventory {
     ) {
         let source = self.find(root, from).map(|node| node.id);
         let destination = self.find(root, to).map(|node| node.id);
-        let (Some(mut source), Some(mut destination)) = (source, destination) else {
+        if let (Some(source), Some(destination)) = (source, destination) {
+            self.transfer_file_charge_by_id(source, destination, alloc, apparent);
+        }
+    }
+
+    pub fn transfer_file_charge_by_id(
+        &mut self,
+        mut source: DirId,
+        mut destination: DirId,
+        alloc: u64,
+        apparent: u64,
+    ) {
+        if source == destination
+            || source.0 as usize >= self.nodes.len()
+            || destination.0 as usize >= self.nodes.len()
+        {
             return;
-        };
+        }
         loop {
             let node = &mut self.nodes[source.0 as usize];
             node.alloc = node.alloc.saturating_sub(alloc);
@@ -478,6 +509,65 @@ impl DiskInventory {
                 break;
             }
             destination = DirId(node.parent);
+        }
+    }
+
+    /// Compare the canonical directory paths of two nodes component-by-component
+    /// from the root without allocating `PathBuf`s.
+    pub fn cmp_dir_paths(&self, a: DirId, b: DirId) -> std::cmp::Ordering {
+        if a == b {
+            return std::cmp::Ordering::Equal;
+        }
+        let mut chain_a = [0u32; 64];
+        let mut chain_b = [0u32; 64];
+        let mut extra_a = Vec::new();
+        let mut extra_b = Vec::new();
+        let slice_a = self.ancestor_chain(a, &mut chain_a, &mut extra_a);
+        let slice_b = self.ancestor_chain(b, &mut chain_b, &mut extra_b);
+
+        for (&id_a, &id_b) in slice_a.iter().rev().zip(slice_b.iter().rev()) {
+            if id_a == id_b {
+                continue;
+            }
+            let name_a = self.raw_name_of(id_a);
+            let name_b = self.raw_name_of(id_b);
+            match name_a.cmp(name_b) {
+                std::cmp::Ordering::Equal => {}
+                ord => return ord,
+            }
+        }
+        slice_a.len().cmp(&slice_b.len())
+    }
+
+    fn raw_name_of(&self, id: u32) -> &[u8] {
+        let record = &self.nodes[id as usize];
+        &self.names[record.name_start as usize..(record.name_start + record.name_len) as usize]
+    }
+
+    fn ancestor_chain<'a>(
+        &self,
+        id: DirId,
+        stack: &'a mut [u32; 64],
+        overflow: &'a mut Vec<u32>,
+    ) -> &'a [u32] {
+        let mut len = 0usize;
+        let mut cur = id.0;
+        while cur != NONE && (cur as usize) < self.nodes.len() {
+            if len < stack.len() {
+                stack[len] = cur;
+                len += 1;
+            } else {
+                if overflow.is_empty() {
+                    overflow.extend_from_slice(&stack[..len]);
+                }
+                overflow.push(cur);
+            }
+            cur = self.nodes[cur as usize].parent;
+        }
+        if overflow.is_empty() {
+            &stack[..len]
+        } else {
+            overflow.as_slice()
         }
     }
 
@@ -544,6 +634,7 @@ impl Deref for DiskInventory {
             next_sibling: NONE,
             name_start: 0,
             name_len: 0,
+            partial_flags: 0,
         };
         self.nodes.first().unwrap_or(&EMPTY)
     }

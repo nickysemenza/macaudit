@@ -21,19 +21,25 @@
 //! their parent's totals, to a small per-directory "largest" list, and to one
 //! global bounded heap of the biggest files in the scan.
 
+mod links;
 pub mod listing;
 
 pub use listing::{Entry, Kind, Listing};
 
-use crate::inventory::{DirId, DiskInventory, MemoryBudget, Reservation};
+use crate::inventory::{
+    DirId, DirectoryRef, DiskInventory, MemoryBudget, Reservation, PARTIAL_DATALESS,
+    PARTIAL_EXCLUDED,
+};
+use links::{LinkOutcome, LinkTable};
 use rayon::prelude::*;
 use std::cmp::Reverse;
-use std::collections::{BinaryHeap, HashMap, HashSet};
+use std::collections::{BinaryHeap, HashSet};
+use std::ffi::OsStr;
 use std::fs;
 use std::ops::BitOr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime};
 
 /// One directory and the totals for everything beneath it.
@@ -57,6 +63,9 @@ pub struct DirNode {
     /// Directories in the subtree that could not be read, plus entries the
     /// kernel could not stat — usually a missing Full Disk Access grant.
     pub errors: u64,
+    /// Per-subtree partialness bitset (`PARTIAL_EXCLUDED`, `PARTIAL_DATALESS`),
+    /// rolled up from children so unrelated clean branches stay trustworthy.
+    pub partial_flags: u8,
     /// Subdirectories, sorted by `alloc` descending then name. Empty when the
     /// walk ran with `keep_tree: false`.
     pub children: Box<[DirNode]>,
@@ -146,6 +155,32 @@ impl DirTree {
             scanned_at: SystemTime::now(),
             elapsed: started.elapsed(),
         }
+    }
+
+    /// True if the walk stopped before traversing the whole root (cancelled,
+    /// timed out, hit an entry/memory limit, or was marked incomplete without
+    /// localized unreadable/dataless/excluded counts explaining why).
+    pub fn was_cut_short(&self) -> bool {
+        self.coverage.cancelled
+            || self.coverage.resource_limited
+            || self.coverage.deadline
+            || self.coverage.entry_limit
+            || (!self.complete
+                && self.errors == 0
+                && self.coverage.dataless == 0
+                && self.coverage.excluded == 0)
+    }
+
+    /// Look up `path` in this tree only if the walk finished cleanly and this
+    /// specific subtree had zero unreadable entries, zero dataless files, and
+    /// zero excluded descendants. Unrelated TCC errors or iCloud stubs in
+    /// other branches of `~` do not invalidate an otherwise clean subtree.
+    pub fn complete_node(&self, path: &Path) -> Option<DirectoryRef<'_>> {
+        if self.was_cut_short() {
+            return None;
+        }
+        let node = self.node.find(&self.root, path)?;
+        (node.errors == 0 && node.partial_flags == 0).then_some(node)
     }
 
     /// The subtree at `path` (which must be the root or under it), children
@@ -340,16 +375,54 @@ impl WalkResult {
     }
 }
 
-struct LinkRec {
-    nlink: u32,
-    seen: u32,
-    alloc: u64,
-    apparent: u64,
-    charged_owner: PathBuf,
-    owner: PathBuf,
-    top_owner: Option<PathBuf>,
-    loose_owner: Option<PathBuf>,
-    _memory: Reservation,
+const DIR_SHARDS: usize = 16;
+const DIR_BUDGET_CHUNK: usize = 64 * 1024;
+
+struct DirSeenShard {
+    set: HashSet<(u64, u64)>,
+    memory: Reservation,
+    accounted_bytes: usize,
+}
+
+struct DirSeenSet {
+    shards: [Mutex<DirSeenShard>; DIR_SHARDS],
+}
+
+impl DirSeenSet {
+    fn new(root_key: (u64, u64)) -> Result<Self, crate::inventory::InventoryError> {
+        let mut shards = Vec::with_capacity(DIR_SHARDS);
+        for _ in 0..DIR_SHARDS {
+            shards.push(Mutex::new(DirSeenShard {
+                set: HashSet::new(),
+                memory: MemoryBudget::shared().reserve(0)?,
+                accounted_bytes: 0,
+            }));
+        }
+        let set = Self {
+            shards: shards.try_into().ok().expect("exact dir shard count"),
+        };
+        let _ = set.try_insert(root_key);
+        Ok(set)
+    }
+
+    /// Returns `Ok(true)` if newly inserted, `Ok(false)` if already visited,
+    /// `Err(())` if the memory budget refused growth.
+    fn try_insert(&self, key: (u64, u64)) -> Result<bool, ()> {
+        let idx = ((key.1 ^ (key.1 >> 12)) as usize) & (DIR_SHARDS - 1);
+        let mut shard = self.shards[idx].lock().expect("seen_dirs shard poisoned");
+        if shard.set.contains(&key) {
+            return Ok(false);
+        }
+        shard.accounted_bytes = shard.accounted_bytes.saturating_add(32);
+        if shard.accounted_bytes > shard.memory.bytes() {
+            let target = shard.accounted_bytes.next_multiple_of(DIR_BUDGET_CHUNK);
+            if shard.memory.resize(target).is_err() {
+                return Err(());
+            }
+        }
+        shard.set.insert(key);
+        Ok(true)
+    }
 }
 
 /// Shared state for one walk. Every rayon worker holds the same `&Walk`.
@@ -359,10 +432,10 @@ struct Walk<'a> {
     stats: Option<&'a WalkStats>,
     cancelled: &'a (dyn Fn() -> bool + Sync),
     root_dev: u64,
-    /// `(dev, ino)` of directories already entered — the firmlink guard.
-    seen_dirs: Mutex<HashSet<(u64, u64)>>,
-    /// `nlink > 1` files: how many links exist, how many the walk saw.
-    links: Mutex<HashMap<(u64, u64), LinkRec>>,
+    /// `(dev, ino)` of directories already entered — sharded firmlink guard.
+    seen_dirs: DirSeenSet,
+    /// Sharded, compact `nlink > 1` file tracker.
+    links: LinkTable,
     top: Mutex<BinaryHeap<Reverse<(u64, PathBuf)>>>,
     /// Lock-free pre-filter: the smallest size in a full `top` heap, else 0.
     top_min: AtomicU64,
@@ -380,9 +453,16 @@ struct Walk<'a> {
     bookkeeping: Mutex<Reservation>,
 }
 
+struct PublisherStop {
+    done: Mutex<bool>,
+    cond: Condvar,
+}
+
 struct InventoryCollector {
-    arena: Arc<Mutex<DiskInventory>>,
-    updates: crossbeam_channel::Sender<(DirId, DirNode, Reservation)>,
+    arena: Arc<RwLock<DiskInventory>>,
+    dirty: Arc<AtomicBool>,
+    has_publisher: bool,
+    stop: Option<Arc<PublisherStop>>,
     worker: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -393,26 +473,31 @@ impl InventoryCollector {
     ) -> Result<Self, crate::inventory::InventoryError> {
         let mut inventory = DiskInventory::new(MemoryBudget::shared())?;
         inventory.add_directory(None, root.as_os_str())?;
-        let arena = Arc::new(Mutex::new(inventory));
-        let (updates, receiver) = crossbeam_channel::bounded::<(DirId, DirNode, Reservation)>(32);
-        let consumer = arena.clone();
-        let worker = std::thread::spawn(move || {
-            let interval = Duration::from_millis(100);
-            let mut deadline = Instant::now() + interval;
-            let mut dirty = false;
-            loop {
-                match receiver.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
-                    Ok((id, totals, _reservation)) => {
-                        consumer.lock().unwrap().update_rollup(id, &totals);
-                        dirty = true;
-                    }
-                    Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
-                    Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
-                }
-                if Instant::now() >= deadline {
-                    if dirty {
-                        if let Some(publisher) = &publisher {
-                            let inventory = consumer.lock().unwrap();
+        let arena = Arc::new(RwLock::new(inventory));
+        let dirty = Arc::new(AtomicBool::new(false));
+        let has_publisher = publisher.is_some();
+        let (stop, worker) = if let Some(publisher) = publisher {
+            let stop = Arc::new(PublisherStop {
+                done: Mutex::new(false),
+                cond: Condvar::new(),
+            });
+            let stop_worker = stop.clone();
+            let consumer = arena.clone();
+            let dirty_worker = dirty.clone();
+            let worker = std::thread::Builder::new()
+                .name("macaudit-inv-pub".into())
+                .spawn(move || {
+                    crate::platform::qos::set_utility_qos();
+                    let interval = Duration::from_millis(100);
+                    let mut done = stop_worker.done.lock().unwrap();
+                    while !*done {
+                        let (guard, _) = stop_worker.cond.wait_timeout(done, interval).unwrap();
+                        done = guard;
+                        if *done {
+                            break;
+                        }
+                        if dirty_worker.swap(false, Ordering::AcqRel) {
+                            let inventory = consumer.read().unwrap();
                             let started = Instant::now();
                             publisher(&inventory);
                             tracing::debug!(
@@ -423,25 +508,28 @@ impl InventoryCollector {
                             );
                         }
                     }
-                    dirty = false;
-                    deadline += interval;
-                    if deadline <= Instant::now() {
-                        deadline = Instant::now() + interval;
-                    }
-                }
-            }
-        });
+                })
+                .expect("inventory publisher thread");
+            (Some(stop), Some(worker))
+        } else {
+            (None, None)
+        };
         Ok(Self {
             arena,
-            updates,
-            worker: Some(worker),
+            dirty,
+            has_publisher,
+            stop,
+            worker,
         })
     }
 
     fn complete(mut self) -> DiskInventory {
-        drop(self.updates);
+        if let Some(stop) = self.stop.take() {
+            *stop.done.lock().unwrap() = true;
+            stop.cond.notify_all();
+        }
         if let Some(worker) = self.worker.take() {
-            worker.join().expect("inventory aggregator panicked");
+            let _ = worker.join();
         }
         Arc::try_unwrap(self.arena)
             .expect("inventory still borrowed")
@@ -449,29 +537,78 @@ impl InventoryCollector {
             .unwrap()
     }
 
-    fn publish(&self, id: DirId, node: &DirNode) -> Result<(), crate::inventory::InventoryError> {
-        let reservation = MemoryBudget::shared().reserve(std::mem::size_of::<DirNode>())?;
-        let totals = DirNode {
-            alloc: node.alloc,
-            apparent: node.apparent,
-            files: node.files,
-            dirs: node.dirs,
-            errors: node.errors,
-            ..DirNode::default()
-        };
-        let started = Instant::now();
-        let result = self
-            .updates
-            .send((id, totals, reservation))
-            .map_err(|_| crate::inventory::InventoryError::ResourceLimit);
-        tracing::trace!(
-            directory_id = id.0,
-            queue_depth = self.updates.len(),
-            send_micros = started.elapsed().as_micros() as u64,
-            "inventory batch enqueued"
-        );
-        result
+    /// Register all direct child directories of `id` and (when live partial
+    /// publishing is active) roll up `id`'s own file totals in one write lock.
+    fn register_children_and_own(
+        &self,
+        id: DirId,
+        own: &DirNode,
+        child_names: &[&OsStr],
+    ) -> Result<Vec<DirId>, crate::inventory::InventoryError> {
+        let mut arena = self.arena.write().unwrap();
+        let mut ids = Vec::with_capacity(child_names.len());
+        for &name in child_names {
+            ids.push(arena.add_directory(Some(id), name)?);
+        }
+        if self.has_publisher
+            && (own.files > 0 || own.alloc > 0 || own.errors > 0 || own.partial_flags != 0)
+        {
+            arena.update_rollup(id, own);
+            self.dirty.store(true, Ordering::Release);
+        }
+        Ok(ids)
     }
+
+    /// Write the final bottom-up summed totals for `id` (no ancestor walk).
+    fn finish_dir(&self, id: DirId, node: &DirNode) {
+        let mut arena = self.arena.write().unwrap();
+        arena.update(id, node);
+    }
+
+    /// Record a failed directory read.
+    fn record_error(&self, id: DirId, node: &DirNode) {
+        let mut arena = self.arena.write().unwrap();
+        if self.has_publisher {
+            arena.update_rollup(id, node);
+            self.dirty.store(true, Ordering::Release);
+        } else {
+            arena.update(id, node);
+        }
+    }
+}
+
+/// Shared 4-thread `QOS_CLASS_UTILITY` pool for primary home/disk walks.
+pub(crate) fn filesystem_pool() -> &'static rayon::ThreadPool {
+    static FILESYSTEM_POOL: std::sync::OnceLock<rayon::ThreadPool> = std::sync::OnceLock::new();
+    FILESYSTEM_POOL.get_or_init(|| {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(4)
+            .thread_name(|index| format!("macaudit-fs-{index}"))
+            .start_handler(|_| {
+                crate::platform::qos::set_utility_qos();
+                let _ = crate::platform::qos::pin_no_materialization_for_thread();
+            })
+            .build()
+            .expect("filesystem pool")
+    })
+}
+
+/// Separate lightweight 2-thread `QOS_CLASS_UTILITY` pool for secondary
+/// `du_blocks*` walks (Tools, Brew Cellar, TimeMachine fallbacks) so a 20-file
+/// package measurement never stalls behind a full home-directory walk.
+pub(crate) fn aux_walk_pool() -> &'static rayon::ThreadPool {
+    static AUX_POOL: std::sync::OnceLock<rayon::ThreadPool> = std::sync::OnceLock::new();
+    AUX_POOL.get_or_init(|| {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .thread_name(|index| format!("macaudit-aux-fs-{index}"))
+            .start_handler(|_| {
+                crate::platform::qos::set_utility_qos();
+                let _ = crate::platform::qos::pin_no_materialization_for_thread();
+            })
+            .build()
+            .expect("aux filesystem pool")
+    })
 }
 
 /// Walk `root` and return its totals (and tree, if `keep_tree`).
@@ -487,16 +624,19 @@ pub fn walk(
     cancelled: &(dyn Fn() -> bool + Sync),
 ) -> WalkResult {
     let started = Instant::now();
-    static FILESYSTEM_POOL: std::sync::OnceLock<rayon::ThreadPool> = std::sync::OnceLock::new();
-    let result = FILESYSTEM_POOL
-        .get_or_init(|| {
-            rayon::ThreadPoolBuilder::new()
-                .num_threads(8)
-                .thread_name(|index| format!("macaudit-fs-{index}"))
-                .build()
-                .expect("filesystem pool")
-        })
-        .install(|| walk_impl(root, opts, visitor, stats, cancelled));
+    // If the caller is already executing on a rayon worker (e.g. `FsScanner`'s
+    // parallel pnpm pass on `filesystem_pool`), run directly on the current
+    // pool rather than cross-installing into `aux_walk_pool`.
+    let result = if rayon::current_thread_index().is_some() {
+        walk_impl(root, opts, visitor, stats, cancelled)
+    } else {
+        let pool = if opts.keep_inventory || opts.keep_tree {
+            filesystem_pool()
+        } else {
+            aux_walk_pool()
+        };
+        pool.install(|| walk_impl(root, opts, visitor, stats, cancelled))
+    };
     tracing::debug!(
         root = %root.display(),
         elapsed_micros = started.elapsed().as_micros() as u64,
@@ -574,14 +714,33 @@ fn walk_impl(
             return result;
         }
     };
+    let seen_dirs = match DirSeenSet::new((first.dev, first.ino)) {
+        Ok(seen) => seen,
+        Err(_) => {
+            let mut result = WalkResult::empty(root, 1);
+            result.resource_limited = true;
+            result.coverage.resource_limited = true;
+            return result;
+        }
+    };
+    let full_links = opts.keep_inventory || opts.top_n > 0 || opts.threshold.is_some();
+    let links = match LinkTable::new(full_links, opts.top_n) {
+        Ok(links) => links,
+        Err(_) => {
+            let mut result = WalkResult::empty(root, 1);
+            result.resource_limited = true;
+            result.coverage.resource_limited = true;
+            return result;
+        }
+    };
     let mut walk = Walk {
         opts: &opts,
         visitor,
         stats: stats.map(Arc::as_ref),
         cancelled,
         root_dev: first.dev,
-        seen_dirs: Mutex::new(HashSet::from([(first.dev, first.ino)])),
-        links: Mutex::new(HashMap::new()),
+        seen_dirs,
+        links,
         top: Mutex::new(BinaryHeap::with_capacity(summary_capacity)),
         top_min: AtomicU64::new(0),
         threshold_files: Mutex::new(Vec::with_capacity(threshold_capacity)),
@@ -601,21 +760,14 @@ fn walk_impl(
     let mut node = walk.scan_listed(&resolved, first, walk.opts.root_flags, DirId(0));
     node.name = root.to_string_lossy().into();
 
-    let externally_linked = walk
-        .links
-        .lock()
-        .expect("links poisoned")
-        .values()
-        .filter(|r| r.seen < r.nlink)
-        .map(|r| r.alloc)
-        .sum();
-    for record in walk.links.lock().unwrap().values() {
-        if let Some(path) = &record.top_owner {
-            walk.offer_top(record.alloc, path.clone());
-        }
-        if let Some(path) = &record.loose_owner {
-            walk.offer_threshold(record.alloc, path.clone());
-        }
+    let mut inventory = walk.inventory.take().map(InventoryCollector::complete);
+    let link_summary = walk.links.finish(inventory.as_mut());
+    let externally_linked = link_summary.externally_linked;
+    for (alloc, path) in link_summary.top_candidates {
+        walk.offer_top(alloc, path);
+    }
+    for (alloc, path) in link_summary.threshold_candidates {
+        walk.offer_threshold(alloc, path);
     }
     let mut top_files: Vec<BigFile> = walk
         .top
@@ -631,37 +783,6 @@ fn walk_impl(
     let mut threshold_files =
         std::mem::take(&mut *walk.threshold_files.lock().expect("threshold poisoned"));
     threshold_files.sort_by(|a, b| b.alloc.cmp(&a.alloc).then_with(|| a.path.cmp(&b.path)));
-
-    let mut inventory = walk.inventory.take().map(InventoryCollector::complete);
-    if let Some(inventory) = inventory.as_mut() {
-        for record in walk.links.lock().unwrap().values() {
-            if record.owner != record.charged_owner {
-                if let (Some(from), Some(to)) =
-                    (record.charged_owner.parent(), record.owner.parent())
-                {
-                    inventory.transfer_file_charge(
-                        &resolved,
-                        from,
-                        to,
-                        record.alloc,
-                        record.apparent,
-                    );
-                }
-            }
-        }
-    }
-    top_files.sort_by(|left, right| {
-        right
-            .alloc
-            .cmp(&left.alloc)
-            .then_with(|| left.path.cmp(&right.path))
-    });
-    threshold_files.sort_by(|left, right| {
-        right
-            .alloc
-            .cmp(&left.alloc)
-            .then_with(|| left.path.cmp(&right.path))
-    });
     let coverage = WalkCoverage {
         unreadable: node.errors,
         excluded: walk.excluded.load(Ordering::Relaxed),
@@ -726,7 +847,7 @@ impl Walk<'_> {
             self.stopped.store(true, Ordering::Relaxed);
             return node;
         }
-        let listing = match listing::list(path) {
+        let listing = match listing::list_child(path) {
             Ok(l) => l,
             Err(error) => {
                 node.errors = 1;
@@ -736,13 +857,14 @@ impl Walk<'_> {
                 }
                 if error.raw_os_error() == Some(libc::EDEADLK) {
                     self.dataless.fetch_add(1, Ordering::Relaxed);
+                    node.partial_flags |= PARTIAL_DATALESS;
                 }
                 self.errors.fetch_add(1, Ordering::Relaxed);
                 if let Some(s) = self.stats {
                     s.errors.fetch_add(1, Ordering::Relaxed);
                 }
                 if let Some(inventory) = &self.inventory {
-                    let _ = inventory.publish(id, &node);
+                    inventory.record_error(id, &node);
                 }
                 return node;
             }
@@ -774,165 +896,95 @@ impl Walk<'_> {
             self.stopped.store(true, Ordering::Relaxed);
         }
 
-        let transient_bytes = listing
-            .entries
-            .iter()
-            .filter(|entry| entry.kind == Kind::Dir)
-            .map(|entry| {
-                path.as_os_str().len()
-                    + entry.name.len() * 2
-                    + std::mem::size_of::<DirNode>() * 3
-                    + 64
-            })
-            .sum();
-        let Ok(transient_memory) = MemoryBudget::shared().reserve(transient_bytes) else {
-            self.resource_limited.store(true, Ordering::Relaxed);
-            self.stopped.store(true, Ordering::Relaxed);
-            node.errors += 1;
-            return node;
+        let transient_memory = if self.opts.keep_tree {
+            let transient_bytes: usize = listing
+                .entries
+                .iter()
+                .filter(|entry| entry.kind == Kind::Dir)
+                .map(|entry| {
+                    path.as_os_str().len()
+                        + entry.name.len() * 2
+                        + std::mem::size_of::<DirNode>() * 3
+                        + 64
+                })
+                .sum();
+            match MemoryBudget::shared().reserve(transient_bytes) {
+                Ok(mem) => Some(mem),
+                Err(_) => {
+                    self.resource_limited.store(true, Ordering::Relaxed);
+                    self.stopped.store(true, Ordering::Relaxed);
+                    node.errors += 1;
+                    return node;
+                }
+            }
+        } else {
+            None
         };
-        let entries = listing.entries;
-        let mut subdirs: Vec<(PathBuf, Flags, DirId)> = Vec::new();
+        let Listing {
+            entries,
+            _memory: listing_memory,
+            ..
+        } = listing;
+        let mut pending_subdirs: Vec<(PathBuf, Flags, &OsStr)> = Vec::new();
         let mut own_files = 0u64;
         let mut own_bytes = 0u64;
+        let arena_ref = self.inventory.as_ref().map(|inv| inv.arena.as_ref());
 
         for e in &entries {
             if e.dataless {
                 self.dataless.fetch_add(1, Ordering::Relaxed);
+                node.partial_flags |= PARTIAL_DATALESS;
             }
             match e.kind {
                 Kind::Dir => {
                     let child = path.join(&e.name);
                     if self.opts.excludes.iter().any(|x| x == &child) {
                         self.excluded.fetch_add(1, Ordering::Relaxed);
+                        node.partial_flags |= PARTIAL_EXCLUDED;
                         continue;
                     }
                     if self.opts.same_device && e.mount_point {
                         self.mounts.fetch_add(1, Ordering::Relaxed);
                         continue;
                     }
-                    // Firmlink / already-visited guard.
-                    let mut seen_dirs = self.seen_dirs.lock().expect("seen_dirs poisoned");
-                    if seen_dirs.contains(&(e.dev, e.ino)) {
-                        self.aliases.fetch_add(1, Ordering::Relaxed);
-                        continue;
+                    // Firmlink / already-visited guard (sharded, batched budget).
+                    match self.seen_dirs.try_insert((e.dev, e.ino)) {
+                        Ok(false) => {
+                            self.aliases.fetch_add(1, Ordering::Relaxed);
+                            continue;
+                        }
+                        Err(()) => {
+                            self.resource_limited.store(true, Ordering::Relaxed);
+                            self.stopped.store(true, Ordering::Relaxed);
+                            break;
+                        }
+                        Ok(true) => {}
                     }
-                    if self.bookkeeping.lock().unwrap().grow(64).is_err() {
-                        self.resource_limited.store(true, Ordering::Relaxed);
-                        self.stopped.store(true, Ordering::Relaxed);
-                        break;
-                    }
-                    seen_dirs.insert((e.dev, e.ino));
-                    drop(seen_dirs);
                     match self.visitor.on_child_dir(path, e, &entries, flags) {
                         DirAction::Descend(f) => {
-                            let child_id = if let Some(inventory) = &self.inventory {
-                                match inventory
-                                    .arena
-                                    .lock()
-                                    .unwrap()
-                                    .add_directory(Some(id), &e.name)
-                                {
-                                    Ok(child_id) => child_id,
-                                    Err(_) => {
-                                        self.resource_limited.store(true, Ordering::Relaxed);
-                                        self.stopped.store(true, Ordering::Relaxed);
-                                        break;
-                                    }
-                                }
-                            } else {
-                                DirId(0)
-                            };
-                            subdirs.push((child, f, child_id));
+                            pending_subdirs.push((child, f, e.name.as_os_str()));
                         }
                         DirAction::Skip => {}
                     }
                 }
                 Kind::File | Kind::Other => {
                     if e.nlink > 1 {
-                        let mut links = self.links.lock().expect("links poisoned");
-                        match links.get_mut(&(e.dev, e.ino)) {
-                            Some(rec) => {
-                                rec.seen += 1;
-                                let candidate = path.join(&e.name);
-                                let extra_bytes = candidate
-                                    .capacity()
-                                    .saturating_sub(rec.owner.capacity())
-                                    + rec.top_owner.as_ref().map_or(
-                                        candidate.capacity(),
-                                        |owner| {
-                                            candidate.capacity().saturating_sub(owner.capacity())
-                                        },
-                                    )
-                                    + rec.loose_owner.as_ref().map_or(
-                                        candidate.capacity(),
-                                        |owner| {
-                                            candidate.capacity().saturating_sub(owner.capacity())
-                                        },
-                                    );
-                                if rec._memory.grow(extra_bytes).is_err() {
-                                    self.resource_limited.store(true, Ordering::Relaxed);
-                                    self.stopped.store(true, Ordering::Relaxed);
-                                    break;
-                                }
-                                if candidate < rec.owner {
-                                    rec.owner.clone_from(&candidate);
-                                }
-                                if e.kind == Kind::File {
-                                    if self.opts.top_n > 0
-                                        && !flags.contains(Flags::NO_TOP)
-                                        && rec
-                                            .top_owner
-                                            .as_ref()
-                                            .is_none_or(|owner| candidate < *owner)
-                                    {
-                                        rec.top_owner = Some(candidate.clone());
-                                    }
-                                    if !flags.contains(Flags::NOT_LOOSE)
-                                        && self.opts.threshold.is_some_and(|threshold| {
-                                            e.alloc > 0 && e.alloc >= threshold
-                                        })
-                                        && rec
-                                            .loose_owner
-                                            .as_ref()
-                                            .is_none_or(|owner| candidate < *owner)
-                                    {
-                                        rec.loose_owner = Some(candidate);
-                                    }
-                                }
-                                continue; // this hard link's bytes are already counted
-                            }
-                            None => {
-                                let owner = path.join(&e.name);
-                                let Ok(memory) = MemoryBudget::shared().reserve(
-                                    std::mem::size_of::<LinkRec>() * 3 + owner.capacity() * 4,
-                                ) else {
-                                    self.resource_limited.store(true, Ordering::Relaxed);
-                                    self.stopped.store(true, Ordering::Relaxed);
-                                    break;
-                                };
-                                links.insert(
-                                    (e.dev, e.ino),
-                                    LinkRec {
-                                        nlink: e.nlink,
-                                        seen: 1,
-                                        alloc: e.alloc,
-                                        apparent: e.apparent,
-                                        charged_owner: owner.clone(),
-                                        top_owner: (e.kind == Kind::File
-                                            && self.opts.top_n > 0
-                                            && !flags.contains(Flags::NO_TOP))
-                                        .then(|| owner.clone()),
-                                        loose_owner: (e.kind == Kind::File
-                                            && !flags.contains(Flags::NOT_LOOSE)
-                                            && self.opts.threshold.is_some_and(|threshold| {
-                                                e.alloc > 0 && e.alloc >= threshold
-                                            }))
-                                        .then(|| owner.clone()),
-                                        owner,
-                                        _memory: memory,
-                                    },
-                                );
+                        match self.links.record(
+                            path,
+                            id,
+                            e,
+                            flags,
+                            self.opts.top_n,
+                            self.top_min.load(Ordering::Relaxed),
+                            self.opts.threshold,
+                            arena_ref,
+                        ) {
+                            LinkOutcome::FirstSeen => {}
+                            LinkOutcome::Duplicate => continue,
+                            LinkOutcome::ResourceLimited => {
+                                self.resource_limited.store(true, Ordering::Relaxed);
+                                self.stopped.store(true, Ordering::Relaxed);
+                                break;
                             }
                         }
                     }
@@ -970,47 +1022,77 @@ impl Walk<'_> {
 
         node.files = own_files;
         node.alloc = own_bytes;
-        if let Some(inventory) = &self.inventory {
-            if inventory.publish(id, &node).is_err() {
-                self.resource_limited.store(true, Ordering::Relaxed);
-                self.stopped.store(true, Ordering::Relaxed);
-            }
-        }
 
+        let subdirs: Vec<(PathBuf, Flags, DirId)> = if let Some(inventory) = &self.inventory {
+            let names: Vec<&OsStr> = pending_subdirs.iter().map(|(_, _, n)| *n).collect();
+            match inventory.register_children_and_own(id, &node, &names) {
+                Ok(child_ids) => pending_subdirs
+                    .into_iter()
+                    .zip(child_ids)
+                    .map(|((p, f, _), cid)| (p, f, cid))
+                    .collect(),
+                Err(_) => {
+                    self.resource_limited.store(true, Ordering::Relaxed);
+                    self.stopped.store(true, Ordering::Relaxed);
+                    Vec::new()
+                }
+            }
+        } else {
+            pending_subdirs
+                .into_iter()
+                .map(|(p, f, _)| (p, f, DirId(0)))
+                .collect()
+        };
+
+        // Release the directory's entry vector and its memory-budget reservation
+        // before recursing into subdirectories so ancestor frames do not retain
+        // listings across deep or wide subtrees.
+        drop(entries);
+        drop(listing_memory);
+
+        let had_subdirs = !subdirs.is_empty();
         // rayon's work stealing is what keeps every core busy on a tree whose
         // branches differ in size by four orders of magnitude.
-        let mut children: Vec<DirNode> = subdirs
-            .into_par_iter()
-            .map(|(path, flags, child_id)| self.scan_dir(&path, flags, child_id))
-            .collect();
+        let mut children: Vec<DirNode> = if !had_subdirs {
+            Vec::new()
+        } else {
+            subdirs
+                .into_par_iter()
+                .map(|(path, flags, child_id)| self.scan_dir(&path, flags, child_id))
+                .collect()
+        };
         for c in &children {
             node.alloc += c.alloc;
             node.apparent += c.apparent;
             node.files += c.files;
             node.dirs += 1 + c.dirs;
             node.errors += c.errors;
+            node.partial_flags |= c.partial_flags;
         }
-        children.sort_by(|a, b| b.alloc.cmp(&a.alloc).then_with(|| a.name.cmp(&b.name)));
-        node.children = children.into_boxed_slice();
+        if self.opts.keep_tree {
+            children.sort_by(|a, b| b.alloc.cmp(&a.alloc).then_with(|| a.name.cmp(&b.name)));
+            node.children = children.into_boxed_slice();
+        }
 
         self.visitor.on_dir_done(path, &node, flags);
         if let Some(inventory) = &self.inventory {
-            if inventory.publish(id, &node).is_err() {
+            // Leaf directories already had their exact final totals written by
+            // `register_children_and_own` when `has_publisher` is active.
+            if had_subdirs || !inventory.has_publisher {
+                inventory.finish_dir(id, &node);
+            }
+        }
+        if let Some(transient_memory) = transient_memory {
+            if self
+                .bookkeeping
+                .lock()
+                .unwrap()
+                .absorb(transient_memory)
+                .is_err()
+            {
                 self.resource_limited.store(true, Ordering::Relaxed);
                 self.stopped.store(true, Ordering::Relaxed);
             }
-        }
-        if !self.opts.keep_tree {
-            node.children = Box::default();
-        } else if self
-            .bookkeeping
-            .lock()
-            .unwrap()
-            .absorb(transient_memory)
-            .is_err()
-        {
-            self.resource_limited.store(true, Ordering::Relaxed);
-            self.stopped.store(true, Ordering::Relaxed);
         }
         node
     }

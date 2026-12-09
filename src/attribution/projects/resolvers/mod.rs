@@ -14,7 +14,7 @@ mod joins;
 mod parsers;
 mod rules;
 
-pub use joins::processes_for;
+pub use joins::{processes_for, ProcessSnapshot};
 
 use crate::attribution::model::{Claim, ResolveEnv};
 

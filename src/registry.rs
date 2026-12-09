@@ -123,7 +123,7 @@ pub const REGISTRY: &[SectionMeta] = &[
         title: "Runtimes",
         short_title: "Runtimes",
         view: ViewKind::Table,
-        build: || Box::new(RuntimesScanner),
+        build: || Box::new(RuntimesScanner::default()),
     },
     SectionMeta {
         id: ScannerId::Docker,

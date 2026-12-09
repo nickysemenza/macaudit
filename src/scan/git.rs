@@ -107,6 +107,7 @@ impl Scanner for GitScanner {
             set.spawn(async move {
                 let _permit = permit;
                 let root = disc.root;
+                let walked_git_size = disc.git_dir_size;
 
                 // A repo living inside another repo's gitignored directory is a
                 // vendored checkout (SwiftPM/pip/etc. clones under a gitignored
@@ -121,11 +122,23 @@ impl Scanner for GitScanner {
                     return Ok(());
                 };
 
-                // Attach the `.git` size: cached when fresh, else emit unsized
-                // now and follow up with a measured re-emit (upsert). Keyed
-                // on the `.git` path so entries never collide with anything
-                // keyed on the checkout root.
+                // Attach the `.git` size: reuse the size FsScanner already
+                // measured during the main walk (zero duplicate walks), else
+                // check the run size cache, else measure with `du_blocks_shared`.
                 let git_dir = root.join(".git");
+                if let Some(bytes) = walked_git_size {
+                    let _ = ctx
+                        .paths
+                        .size_cache
+                        .clone()
+                        .upsert_batch(&[(git_dir, CachedSize { size: bytes })]);
+                    let mut finding = finding.size(bytes);
+                    if let Some(meta) = finding.meta.as_object_mut() {
+                        meta.insert("size_complete".into(), json!(true));
+                    }
+                    ctx.emit(finding).await;
+                    return Ok(());
+                }
                 let cached = cache.get(&git_dir).copied();
                 match cached {
                     Some(c) => {
@@ -300,65 +313,82 @@ async fn inspect_repo(
         return Ok(None);
     }
     let st = parse_status(&status.stdout_str());
-    let last_used = match git_command(
-        ctx,
-        &[
-            "--no-optional-locks",
-            "-C",
-            &root_str,
-            "log",
-            "-1",
-            "--format=%ct",
-        ],
-    )
-    .await
-    {
-        Ok(out) if out.success() => out
-            .stdout_str()
-            .trim()
-            .parse::<u64>()
-            .ok()
-            .map(|secs| UNIX_EPOCH + Duration::from_secs(secs)),
-        Ok(_) => None,
-        Err(error) => return Err(error),
+    let (disk_meta, worktrees) = {
+        let wt_root = root.clone();
+        let read_disk_meta = ctx.runner.is_real();
+        tokio::task::spawn_blocking(move || {
+            let meta = if read_disk_meta {
+                crate::scan::git_meta::read_repo_meta(&wt_root)
+            } else {
+                crate::scan::git_meta::GitDiskMeta::default()
+            };
+            let wts = crate::attribution::projects::discovery::linked_worktrees(&wt_root);
+            (meta, wts)
+        })
+        .await
+        .unwrap_or_default()
     };
     if ctx.cancelled() {
         return Err(crate::runner::CommandError::Cancelled);
     }
-    let stash_count = match git_command(
-        ctx,
-        &["--no-optional-locks", "-C", &root_str, "stash", "list"],
-    )
-    .await
-    {
-        Ok(out) if out.success() => out
-            .stdout_str()
-            .lines()
-            .filter(|line| !line.trim().is_empty())
-            .count(),
-        Ok(out) => {
-            crate::scan::report_command_error(
-                ctx,
-                "git",
-                &crate::runner::CommandError::Unavailable(anyhow::anyhow!(
-                    "git stash list exited with status {}",
-                    out.status
-                )),
-            )
-            .await;
-            0
-        }
-        Err(error) => return Err(error),
+
+    let last_used = match disk_meta.last_used {
+        Some(ts) => Some(ts),
+        None => match git_command(
+            ctx,
+            &[
+                "--no-optional-locks",
+                "-C",
+                &root_str,
+                "log",
+                "-1",
+                "--format=%ct",
+            ],
+        )
+        .await
+        {
+            Ok(out) if out.success() => out
+                .stdout_str()
+                .trim()
+                .parse::<u64>()
+                .ok()
+                .map(|secs| UNIX_EPOCH + Duration::from_secs(secs)),
+            Ok(_) => None,
+            Err(error) => return Err(error),
+        },
     };
     if ctx.cancelled() {
         return Err(crate::runner::CommandError::Cancelled);
     }
-    let wt_root = root.clone();
-    let worktrees = tokio::task::spawn_blocking(move || {
-        crate::attribution::projects::discovery::linked_worktrees(&wt_root)
-    })
-    .await
-    .unwrap_or_default();
+
+    let stash_count = match disk_meta.stash_count {
+        Some(n) => n,
+        None => match git_command(
+            ctx,
+            &["--no-optional-locks", "-C", &root_str, "stash", "list"],
+        )
+        .await
+        {
+            Ok(out) if out.success() => out
+                .stdout_str()
+                .lines()
+                .filter(|line| !line.trim().is_empty())
+                .count(),
+            Ok(out) => {
+                crate::scan::report_command_error(
+                    ctx,
+                    "git",
+                    &crate::runner::CommandError::Unavailable(anyhow::anyhow!(
+                        "git stash list exited with status {}",
+                        out.status
+                    )),
+                )
+                .await;
+                0
+            }
+            Err(error) => return Err(error),
+        },
+    };
     if ctx.cancelled() {
         return Err(crate::runner::CommandError::Cancelled);
     }
@@ -610,11 +640,7 @@ mod tests {
         );
         let (mut ctx, mut rx, repo_tx) = ctx_with(runner);
         ctx.paths = Arc::new(Paths::from_home(home.path()));
-        repo_tx
-            .send(RepoDiscovery {
-                root: inner.clone(),
-            })
-            .unwrap();
+        repo_tx.send(RepoDiscovery::new(inner.clone())).unwrap();
         drop(repo_tx);
         GitScanner.scan(ctx).await.unwrap();
         assert!(
@@ -669,7 +695,7 @@ mod tests {
             );
         let (mut ctx, mut rx, repo_tx) = ctx_with(runner);
         ctx.paths = Arc::new(Paths::from_home(home.path()));
-        repo_tx.send(RepoDiscovery { root: inner }).unwrap();
+        repo_tx.send(RepoDiscovery::new(inner)).unwrap();
         drop(repo_tx);
         GitScanner.scan(ctx).await.unwrap();
         let mut names = Vec::new();
@@ -729,7 +755,7 @@ mod tests {
             );
         let (mut ctx, mut rx, repo_tx) = ctx_with(runner);
         ctx.paths = Arc::new(Paths::from_home(home.path()));
-        repo_tx.send(RepoDiscovery { root: repo.clone() }).unwrap();
+        repo_tx.send(RepoDiscovery::new(repo.clone())).unwrap();
         drop(repo_tx);
         let run_cache = ctx.paths.size_cache.clone();
         GitScanner.scan(ctx).await.unwrap();
@@ -802,9 +828,7 @@ mod tests {
             );
         let (ctx, mut rx, repo_tx) = ctx_with(runner);
         repo_tx
-            .send(RepoDiscovery {
-                root: PathBuf::from(repo),
-            })
+            .send(RepoDiscovery::new(PathBuf::from(repo)))
             .unwrap();
         drop(repo_tx);
         GitScanner.scan(ctx).await.unwrap();
@@ -877,9 +901,7 @@ mod tests {
 
         // Feed one repo, then drop the sender so the scanner terminates.
         repo_tx
-            .send(RepoDiscovery {
-                root: PathBuf::from(repo),
-            })
+            .send(RepoDiscovery::new(PathBuf::from(repo)))
             .unwrap();
         drop(repo_tx);
 
@@ -939,9 +961,7 @@ mod tests {
 
         let (ctx, mut rx, repo_tx) = ctx_with(runner);
         repo_tx
-            .send(RepoDiscovery {
-                root: PathBuf::from(repo),
-            })
+            .send(RepoDiscovery::new(PathBuf::from(repo)))
             .unwrap();
         drop(repo_tx);
 

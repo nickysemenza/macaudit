@@ -16,6 +16,7 @@ pub mod brew;
 pub mod docker;
 pub mod fs;
 pub mod git;
+mod git_meta;
 pub mod global_tools;
 pub mod ios;
 pub mod launchd;
@@ -50,13 +51,18 @@ use crate::scan::pipe::{RepoReceiver, RepoSender};
 pub fn read_head(path: &Path, max_bytes: usize) -> Option<String> {
     use std::io::Read;
     let _materialization = walk::listing::MaterializationGuard::enter().ok()?;
-    let _memory = crate::inventory::MemoryBudget::shared()
-        .reserve(max_bytes.checked_mul(3)?)
-        .ok()?;
     let mut file = std::fs::File::open(path).ok()?;
-    let mut buf = vec![0u8; max_bytes];
+    let target = file
+        .metadata()
+        .ok()
+        .map(|m| (m.len() as usize).min(max_bytes))
+        .unwrap_or(max_bytes);
+    let _memory = crate::inventory::MemoryBudget::shared()
+        .reserve(target.checked_mul(2)?.saturating_add(64))
+        .ok()?;
+    let mut buf = vec![0u8; target];
     let mut total = 0;
-    while total < max_bytes {
+    while total < target {
         match file.read(&mut buf[total..]) {
             Ok(0) => break,
             Ok(n) => total += n,
@@ -409,9 +415,7 @@ mod tests {
         );
         let (sender, receiver) = pipe::repo_channel();
         sender
-            .send(pipe::RepoDiscovery {
-                root: tmp.path().join("repo"),
-            })
+            .send(pipe::RepoDiscovery::new(tmp.path().join("repo")))
             .unwrap();
         ctx.current = ScannerId::Git;
         ctx.repo_rx = Some(Arc::new(tokio::sync::Mutex::new(receiver)));

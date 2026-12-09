@@ -574,6 +574,38 @@ fn observed_opens(
     if owners.apps.is_empty() || candidates.is_empty() {
         return result;
     }
+
+    if env.is_real_runner() {
+        let procs = crate::platform::proc::user_executable_paths();
+        let mut pid_owner: HashMap<u32, String> = HashMap::new();
+        for (pid, comm) in &procs {
+            for app in &owners.apps {
+                if let Some(path) = &app.owner.path {
+                    if comm.starts_with(&*path.to_string_lossy()) {
+                        pid_owner.insert(*pid, app.owner.key.clone());
+                        break;
+                    }
+                }
+            }
+        }
+        if pid_owner.is_empty() {
+            return result;
+        }
+        let pids: Vec<u32> = pid_owner.keys().copied().collect();
+        let open_paths = crate::platform::proc::open_vnode_paths_for_pids(&pids);
+        for (pid, open_path) in &open_paths {
+            let Some(owner_key) = pid_owner.get(pid) else {
+                continue;
+            };
+            for candidate in candidates {
+                if open_path.starts_with(&candidate.path) {
+                    result.insert((owner_key.clone(), candidate.path.clone()));
+                }
+            }
+        }
+        return result;
+    }
+
     let Some(ps_out) = env.run_blocking("ps", &["-axo", "pid,comm"]) else {
         return result;
     };

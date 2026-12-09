@@ -37,161 +37,86 @@ fn resource_error() -> io::Error {
     io::Error::from_raw_os_error(libc::ENOMEM)
 }
 
-#[cfg(target_os = "macos")]
-mod materialization {
-    use std::io;
-    use std::marker::PhantomData;
-    use std::rc::Rc;
+pub(crate) use crate::platform::qos::MaterializationGuard;
 
+#[cfg(all(test, target_os = "macos"))]
+mod materialization_tests {
     const POLICY_TYPE: libc::c_int = 3;
     const THREAD_SCOPE: libc::c_int = 1;
     const POLICY_OFF: libc::c_int = 1;
 
     extern "C" {
         fn getiopolicy_np(policy_type: libc::c_int, scope: libc::c_int) -> libc::c_int;
-        fn setiopolicy_np(
-            policy_type: libc::c_int,
-            scope: libc::c_int,
-            policy: libc::c_int,
-        ) -> libc::c_int;
     }
 
-    pub(crate) struct Guard {
-        previous: libc::c_int,
-        _thread: PhantomData<Rc<()>>,
+    #[test]
+    fn thread_policy_is_restored_after_listing_error() {
+        let previous = unsafe { getiopolicy_np(POLICY_TYPE, THREAD_SCOPE) };
+        assert!(
+            super::list_stat(std::path::Path::new("/nonexistent-macaudit-policy-test")).is_err()
+        );
+        assert_eq!(
+            unsafe { getiopolicy_np(POLICY_TYPE, THREAD_SCOPE) },
+            previous
+        );
+        assert!(super::bulk::list_bulk(
+            std::path::Path::new("/nonexistent-macaudit-policy-test"),
+            true,
+        )
+        .is_err());
+        assert_eq!(
+            unsafe { getiopolicy_np(POLICY_TYPE, THREAD_SCOPE) },
+            previous
+        );
     }
 
-    impl Guard {
-        pub(crate) fn enter() -> io::Result<Self> {
-            let previous = unsafe { getiopolicy_np(POLICY_TYPE, THREAD_SCOPE) };
-            if previous < 0 || unsafe { setiopolicy_np(POLICY_TYPE, THREAD_SCOPE, POLICY_OFF) } < 0
-            {
-                return Err(io::Error::last_os_error());
-            }
-            Ok(Self {
-                previous,
-                _thread: PhantomData,
-            })
+    #[test]
+    fn visitor_reads_remain_guarded_on_walker_threads() {
+        use crate::scan::walk::{walk, DirAction, DirNode, Entry, Flags, Visitor, WalkOptions};
+        use std::path::Path;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct PolicyVisitor {
+            callbacks: AtomicUsize,
         }
-    }
 
-    impl Drop for Guard {
-        fn drop(&mut self) {
-            unsafe { setiopolicy_np(POLICY_TYPE, THREAD_SCOPE, self.previous) };
-        }
-    }
-
-    #[cfg(test)]
-    mod tests {
-        use super::*;
-
-        #[test]
-        fn thread_policy_is_disabled_and_restored_across_nested_guards() {
-            let previous = unsafe { getiopolicy_np(POLICY_TYPE, THREAD_SCOPE) };
-            assert!(previous >= 0);
-            {
-                let _outer = Guard::enter().unwrap();
+        impl Visitor for PolicyVisitor {
+            fn on_child_dir(
+                &self,
+                _parent: &Path,
+                _child: &Entry,
+                _siblings: &[Entry],
+                flags: Flags,
+            ) -> DirAction {
                 assert_eq!(
                     unsafe { getiopolicy_np(POLICY_TYPE, THREAD_SCOPE) },
                     POLICY_OFF
                 );
-                {
-                    let _inner = Guard::enter().unwrap();
-                }
+                self.callbacks.fetch_add(1, Ordering::Relaxed);
+                DirAction::Descend(flags)
+            }
+
+            fn on_dir_done(&self, _dir: &Path, _node: &DirNode, _flags: Flags) {
                 assert_eq!(
                     unsafe { getiopolicy_np(POLICY_TYPE, THREAD_SCOPE) },
                     POLICY_OFF
                 );
+                self.callbacks.fetch_add(1, Ordering::Relaxed);
             }
-            assert_eq!(
-                unsafe { getiopolicy_np(POLICY_TYPE, THREAD_SCOPE) },
-                previous
-            );
         }
 
-        #[test]
-        fn thread_policy_is_restored_after_listing_error() {
-            let previous = unsafe { getiopolicy_np(POLICY_TYPE, THREAD_SCOPE) };
-            assert!(super::super::list_stat(std::path::Path::new(
-                "/nonexistent-macaudit-policy-test"
-            ))
-            .is_err());
-            assert_eq!(
-                unsafe { getiopolicy_np(POLICY_TYPE, THREAD_SCOPE) },
-                previous
-            );
-            assert!(super::super::bulk::list_bulk(std::path::Path::new(
-                "/nonexistent-macaudit-policy-test"
-            ))
-            .is_err());
-            assert_eq!(
-                unsafe { getiopolicy_np(POLICY_TYPE, THREAD_SCOPE) },
-                previous
-            );
+        let root = tempfile::tempdir().unwrap();
+        for index in 0..8 {
+            std::fs::create_dir_all(root.path().join(format!("branch-{index}/nested"))).unwrap();
         }
-
-        #[test]
-        fn visitor_reads_remain_guarded_on_walker_threads() {
-            use crate::scan::walk::{walk, DirAction, DirNode, Entry, Flags, Visitor, WalkOptions};
-            use std::path::Path;
-            use std::sync::atomic::{AtomicUsize, Ordering};
-
-            struct PolicyVisitor {
-                callbacks: AtomicUsize,
-            }
-
-            impl Visitor for PolicyVisitor {
-                fn on_child_dir(
-                    &self,
-                    _parent: &Path,
-                    _child: &Entry,
-                    _siblings: &[Entry],
-                    flags: Flags,
-                ) -> DirAction {
-                    assert_eq!(
-                        unsafe { getiopolicy_np(POLICY_TYPE, THREAD_SCOPE) },
-                        POLICY_OFF
-                    );
-                    self.callbacks.fetch_add(1, Ordering::Relaxed);
-                    DirAction::Descend(flags)
-                }
-
-                fn on_dir_done(&self, _dir: &Path, _node: &DirNode, _flags: Flags) {
-                    assert_eq!(
-                        unsafe { getiopolicy_np(POLICY_TYPE, THREAD_SCOPE) },
-                        POLICY_OFF
-                    );
-                    self.callbacks.fetch_add(1, Ordering::Relaxed);
-                }
-            }
-
-            let root = tempfile::tempdir().unwrap();
-            for index in 0..8 {
-                std::fs::create_dir_all(root.path().join(format!("branch-{index}/nested")))
-                    .unwrap();
-            }
-            let visitor = PolicyVisitor {
-                callbacks: AtomicUsize::new(0),
-            };
-            let result = walk(root.path(), WalkOptions::default(), &visitor, None, &|| {
-                false
-            });
-            assert!(result.complete);
-            assert_eq!(visitor.callbacks.load(Ordering::Relaxed), 33);
-        }
-    }
-}
-
-#[cfg(target_os = "macos")]
-pub(crate) use materialization::Guard as MaterializationGuard;
-
-#[cfg(not(target_os = "macos"))]
-pub(crate) struct MaterializationGuard;
-
-#[cfg(not(target_os = "macos"))]
-impl MaterializationGuard {
-    pub(crate) fn enter() -> io::Result<Self> {
-        Ok(Self)
+        let visitor = PolicyVisitor {
+            callbacks: AtomicUsize::new(0),
+        };
+        let result = walk(root.path(), WalkOptions::default(), &visitor, None, &|| {
+            false
+        });
+        assert!(result.complete);
+        assert_eq!(visitor.callbacks.load(Ordering::Relaxed), 33);
     }
 }
 
@@ -314,19 +239,33 @@ pub fn force_stat(on: bool) {
 /// List `path`, preferring the bulk syscall and degrading to `readdir` only
 /// when the volume does not support it.
 pub fn list(path: &Path) -> io::Result<Listing> {
+    list_inner(path, true)
+}
+
+/// Fast path for recursive child directories already observed as non-dataless
+/// directories by their parent's `getattrlistbulk` call: skips the redundant
+/// pre-open `lstat` while still enforcing `O_NOFOLLOW | O_DIRECTORY` and
+/// `fstat` mount/dataless verification.
+pub(crate) fn list_child(path: &Path) -> io::Result<Listing> {
+    list_inner(path, false)
+}
+
+fn list_inner(path: &Path, pre_lstat: bool) -> io::Result<Listing> {
     if FORCE_STAT.load(std::sync::atomic::Ordering::Relaxed) {
-        return list_stat(path);
+        return list_stat_with_budget(path, MemoryBudget::shared(), pre_lstat);
     }
     #[cfg(target_os = "macos")]
     {
-        match bulk::list_bulk(path) {
-            Err(e) if is_unsupported(&e) => list_stat(path),
+        match bulk::list_bulk(path, pre_lstat) {
+            Err(e) if is_unsupported(&e) => {
+                list_stat_with_budget(path, MemoryBudget::shared(), pre_lstat)
+            }
             r => r,
         }
     }
     #[cfg(not(target_os = "macos"))]
     {
-        list_stat(path)
+        list_stat_with_budget(path, MemoryBudget::shared(), pre_lstat)
     }
 }
 
@@ -343,12 +282,16 @@ fn is_unsupported(e: &io::Error) -> bool {
 /// Names are borrowed from `readdir` until budgeted storage is available;
 /// `fstatat(AT_SYMLINK_NOFOLLOW)` keeps symlinks unfollowed.
 pub fn list_stat(path: &Path) -> io::Result<Listing> {
-    list_stat_with_budget(path, MemoryBudget::shared())
+    list_stat_with_budget(path, MemoryBudget::shared(), true)
 }
 
-fn list_stat_with_budget(path: &Path, budget: Arc<MemoryBudget>) -> io::Result<Listing> {
+fn list_stat_with_budget(
+    path: &Path,
+    budget: Arc<MemoryBudget>,
+    pre_lstat: bool,
+) -> io::Result<Listing> {
     let _policy = MaterializationGuard::enter()?;
-    let (fd, own) = open_directory(path, &budget)?;
+    let (fd, own) = open_directory(path, &budget, pre_lstat)?;
     let mut out = Listing::with_budget(budget)?;
     out.dev = own.st_dev as u64;
     out.ino = inode_number(own.st_ino);
@@ -466,32 +409,53 @@ fn entry_from_stat(metadata: &libc::stat) -> Entry {
     }
 }
 
-fn open_directory(path: &Path, budget: &Arc<MemoryBudget>) -> io::Result<(OwnedFd, libc::stat)> {
+fn open_directory(
+    path: &Path,
+    budget: &Arc<MemoryBudget>,
+    pre_lstat: bool,
+) -> io::Result<(OwnedFd, libc::stat)> {
     let raw_path = path.as_os_str().as_bytes();
     if raw_path.contains(&0) {
         return Err(io::Error::from(io::ErrorKind::InvalidInput));
     }
-    let path_bytes = raw_path.len().checked_add(1).ok_or_else(resource_error)?;
-    let _path_memory = budget.reserve(path_bytes).map_err(|_| resource_error())?;
-    let mut terminated_path = Vec::new();
-    terminated_path
-        .try_reserve_exact(path_bytes)
-        .map_err(|_| resource_error())?;
-    terminated_path.extend_from_slice(raw_path);
-    terminated_path.push(0);
-    let cpath = CString::from_vec_with_nul(terminated_path)
-        .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+    // Common case: path fits in a 1024-byte stack buffer (zero heap allocation
+    // and zero global MemoryBudget atomic traffic per directory).
+    let mut stack_buf = [0u8; 1024];
+    let _heap_cpath: Option<(CString, Reservation)>;
+    let cptr = if raw_path.len() < stack_buf.len() {
+        stack_buf[..raw_path.len()].copy_from_slice(raw_path);
+        stack_buf[raw_path.len()] = 0;
+        _heap_cpath = None;
+        stack_buf.as_ptr().cast::<libc::c_char>()
+    } else {
+        let path_bytes = raw_path.len().checked_add(1).ok_or_else(resource_error)?;
+        let path_memory = budget.reserve(path_bytes).map_err(|_| resource_error())?;
+        let mut terminated_path = Vec::new();
+        terminated_path
+            .try_reserve_exact(path_bytes)
+            .map_err(|_| resource_error())?;
+        terminated_path.extend_from_slice(raw_path);
+        terminated_path.push(0);
+        let cpath = CString::from_vec_with_nul(terminated_path)
+            .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+        let ptr = cpath.as_ptr();
+        _heap_cpath = Some((cpath, path_memory));
+        ptr
+    };
+
     let mut metadata: libc::stat = unsafe { std::mem::zeroed() };
-    if unsafe { libc::lstat(cpath.as_ptr(), &mut metadata) } < 0 {
-        return Err(io::Error::last_os_error());
+    if pre_lstat {
+        if unsafe { libc::lstat(cptr, &mut metadata) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if metadata.st_mode & libc::S_IFMT == libc::S_IFLNK {
+            return Err(io::Error::from_raw_os_error(libc::ELOOP));
+        }
+        refuse_dataless_directory(&metadata)?;
     }
-    if metadata.st_mode & libc::S_IFMT == libc::S_IFLNK {
-        return Err(io::Error::from_raw_os_error(libc::ELOOP));
-    }
-    refuse_dataless_directory(&metadata)?;
     let raw_fd = unsafe {
         libc::open(
-            cpath.as_ptr(),
+            cptr,
             libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
         )
     };
@@ -557,10 +521,10 @@ mod bulk {
     }
 
     /// The fast path: one syscall per batch of entries, no per-file `lstat`.
-    pub fn list_bulk(path: &Path) -> io::Result<Listing> {
+    pub fn list_bulk(path: &Path, pre_lstat: bool) -> io::Result<Listing> {
         let _policy = MaterializationGuard::enter()?;
         let budget = MemoryBudget::shared();
-        let (fd, metadata) = open_directory(path, &budget)?;
+        let (fd, metadata) = open_directory(path, &budget, pre_lstat)?;
         let mut out = Listing::with_budget(budget.clone())?;
         out.dev = metadata.st_dev as u64;
         out.ino = super::inode_number(metadata.st_ino);
@@ -952,7 +916,7 @@ mod tests {
     #[test]
     fn bulk_and_stat_agree() {
         let dir = fixture();
-        let bulk = bulk::list_bulk(dir.path()).expect("bulk");
+        let bulk = bulk::list_bulk(dir.path(), true).expect("bulk");
         let stat = list_stat(dir.path()).expect("stat");
         let mut b: Vec<_> = bulk.entries.iter().map(key).collect();
         let mut s: Vec<_> = stat.entries.iter().map(key).collect();
@@ -1104,7 +1068,7 @@ mod tests {
     fn stat_listing_returns_explicit_resource_error() {
         let dir = fixture();
         let budget = MemoryBudget::new(dir.path().as_os_str().as_bytes().len() + 1);
-        let error = list_stat_with_budget(dir.path(), budget.clone()).unwrap_err();
+        let error = list_stat_with_budget(dir.path(), budget.clone(), true).unwrap_err();
         assert_eq!(error.raw_os_error(), Some(libc::ENOMEM));
         assert_eq!(budget.used(), 0);
         assert!(budget.peak() <= budget.limit());
@@ -1144,7 +1108,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let name = OsString::from("raw-☃");
         File::create(dir.path().join(&name)).unwrap();
-        let bulk = bulk::list_bulk(dir.path()).unwrap();
+        let bulk = bulk::list_bulk(dir.path(), true).unwrap();
         let stat = list_stat(dir.path()).unwrap();
         assert_eq!(bulk.entries.len(), 1);
         assert_eq!(stat.entries.len(), 1);

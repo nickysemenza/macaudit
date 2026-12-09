@@ -163,6 +163,18 @@ fn manifest_projects(env: &ResolveEnv<'_>, exclude: &[PathBuf]) -> Vec<Project> 
         return Vec::new();
     };
 
+    let mut skip_roots: Vec<PathBuf> = vec![home.join("go/pkg")];
+    if let Ok(gopath) = std::env::var("GOPATH") {
+        if !gopath.is_empty() {
+            skip_roots.push(PathBuf::from(gopath).join("pkg"));
+        }
+    }
+    if let Ok(gomodcache) = std::env::var("GOMODCACHE") {
+        if !gomodcache.is_empty() {
+            skip_roots.push(PathBuf::from(gomodcache));
+        }
+    }
+
     let mut projects = Vec::new();
     let mut checked = 0usize;
     let mut stack: Vec<(PathBuf, DirectoryRef<'_>, usize)> = vec![(home, home_node, 0)];
@@ -170,9 +182,11 @@ fn manifest_projects(env: &ResolveEnv<'_>, exclude: &[PathBuf]) -> Vec<Project> 
         if checked >= MAX_CANDIDATES {
             break;
         }
-        if exclude.iter().any(|root| path.starts_with(root)) {
-            // Already covered by a git root/worktree — nothing under it is
-            // a separate project (monorepo sub-packages fold into it).
+        if exclude.iter().any(|root| path.starts_with(root))
+            || skip_roots.iter().any(|root| path.starts_with(root))
+        {
+            // Already covered by a git root/worktree, or a language dependency
+            // cache (e.g. `~/go/pkg/mod`) whose contents are never user projects.
             continue;
         }
 
@@ -320,6 +334,52 @@ mod tests {
     #[test]
     fn checkout_from_gitdir_rejects_empty_content() {
         assert_eq!(checkout_from_gitdir("\n", Path::new("/x")), None);
+    }
+
+    #[test]
+    fn manifest_sweep_skips_go_module_cache() {
+        let home = tempfile::tempdir().unwrap();
+        let cached_mod = home.path().join("go/pkg/mod/example.com/lib@v1.0.0");
+        let real_proj = home.path().join("go/src/my-service");
+        std::fs::create_dir_all(&cached_mod).unwrap();
+        std::fs::create_dir_all(&real_proj).unwrap();
+        std::fs::write(cached_mod.join("go.mod"), "module example.com/lib\n").unwrap();
+        std::fs::write(real_proj.join("go.mod"), "module my-service\n").unwrap();
+
+        fn dir_node(name: &str, children: Vec<DirNode>) -> DirNode {
+            DirNode {
+                name: name.into(),
+                children: children.into_boxed_slice(),
+                ..DirNode::default()
+            }
+        }
+
+        let root_node = dir_node(
+            "home",
+            vec![dir_node(
+                "go",
+                vec![
+                    dir_node(
+                        "pkg",
+                        vec![dir_node(
+                            "mod",
+                            vec![dir_node(
+                                "example.com",
+                                vec![dir_node("lib@v1.0.0", vec![])],
+                            )],
+                        )],
+                    ),
+                    dir_node("src", vec![dir_node("my-service", vec![])]),
+                ],
+            )],
+        );
+        let mut fixture = crate::attribution::testutil::EnvFixture::new();
+        fixture.paths = Paths::from_home(home.path());
+        fixture.trees.push(tree_fixture(home.path(), &root_node));
+        let env = fixture.env();
+        let projects = manifest_projects(&env, &[]);
+        assert_eq!(projects.len(), 1);
+        assert_eq!(projects[0].root, real_proj);
     }
 
     #[test]

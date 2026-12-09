@@ -447,39 +447,67 @@ fn listening_ports_by_pid(env: &ResolveEnv<'_>) -> HashMap<u32, Vec<u16>> {
     map
 }
 
+/// Once-per-pass snapshot of live user processes (CWD + command name via
+/// `libproc`) and listening TCP ports from the Ports section. Shared across
+/// every discovered project so resolving 100+ projects never spawns `lsof`.
+pub struct ProcessSnapshot {
+    cwds: Vec<crate::platform::proc::ProcessCwd>,
+    listening: HashMap<u32, Vec<u16>>,
+}
+
+impl ProcessSnapshot {
+    pub fn capture(env: &ResolveEnv<'_>) -> Self {
+        let listening = listening_ports_by_pid(env);
+        let cwds = if cfg!(target_os = "macos") {
+            crate::platform::proc::user_process_cwds()
+        } else {
+            let files = lsof::snapshot(env);
+            let commands: HashMap<u32, &str> =
+                files.iter().map(|f| (f.pid, f.command.as_str())).collect();
+            lsof::cwd_by_pid(&files)
+                .into_iter()
+                .map(|(pid, cwd)| crate::platform::proc::ProcessCwd {
+                    pid,
+                    command: commands.get(&pid).copied().unwrap_or_default().to_owned(),
+                    cwd,
+                })
+                .collect()
+        };
+        Self { cwds, listening }
+    }
+
+    pub fn for_project(&self, project: &Project) -> (Vec<Proc>, Vec<u16>) {
+        let mut procs = Vec::new();
+        let mut ports: Vec<u16> = Vec::new();
+
+        for proc_info in &self.cwds {
+            let tree_cwd = attribution_paths::tree_path(&proc_info.cwd);
+            if !under_project(&tree_cwd, project) {
+                continue;
+            }
+            let kind = classify(&proc_info.command, proc_info.pid, &self.listening);
+            procs.push(Proc {
+                pid: proc_info.pid,
+                name: proc_info.command.clone(),
+                kind,
+                cwd: proc_info.cwd.clone(),
+            });
+            if let Some(pid_ports) = self.listening.get(&proc_info.pid) {
+                ports.extend(pid_ports.iter().copied());
+            }
+        }
+        procs.sort_by_key(|p| p.pid);
+        ports.sort_unstable();
+        ports.dedup();
+        (procs, ports)
+    }
+}
+
 /// The processes whose cwd is inside `project` (or one of its worktrees),
 /// one per pid, plus every port from the Ports snapshot owned by one of
 /// those pids.
 pub fn processes_for(project: &Project, env: &ResolveEnv<'_>) -> (Vec<Proc>, Vec<u16>) {
-    let files = lsof::snapshot(env);
-    let cwds = lsof::cwd_by_pid(&files);
-    let commands: HashMap<u32, &str> = files.iter().map(|f| (f.pid, f.command.as_str())).collect();
-    let listening = listening_ports_by_pid(env);
-
-    let mut procs = Vec::new();
-    let mut ports: Vec<u16> = Vec::new();
-
-    for (&pid, cwd) in &cwds {
-        let tree_cwd = attribution_paths::tree_path(cwd);
-        if !under_project(&tree_cwd, project) {
-            continue;
-        }
-        let command = commands.get(&pid).copied().unwrap_or_default();
-        let kind = classify(command, pid, &listening);
-        procs.push(Proc {
-            pid,
-            name: command.to_string(),
-            kind,
-            cwd: cwd.clone(),
-        });
-        if let Some(pid_ports) = listening.get(&pid) {
-            ports.extend(pid_ports.iter().copied());
-        }
-    }
-    procs.sort_by_key(|p| p.pid);
-    ports.sort_unstable();
-    ports.dedup();
-    (procs, ports)
+    ProcessSnapshot::capture(env).for_project(project)
 }
 
 #[cfg(test)]

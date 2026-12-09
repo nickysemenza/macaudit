@@ -453,6 +453,7 @@ pub struct ResolveEnv<'a> {
     /// fields apart first.
     head_cache: Mutex<HeadCache>,
     pub(crate) package_integrities: std::sync::OnceLock<PackageIntegrities>,
+    token: tokio_util::sync::CancellationToken,
 }
 
 struct HeadCache {
@@ -481,7 +482,23 @@ impl<'a> ResolveEnv<'a> {
                     .expect("zero-byte reservation"),
             }),
             package_integrities: std::sync::OnceLock::new(),
+            token: tokio_util::sync::CancellationToken::new(),
         }
+    }
+
+    /// Attach the owning scan's cancellation token so blocking subprocess
+    /// probes abort promptly when a scan is cancelled.
+    pub fn with_token(mut self, token: tokio_util::sync::CancellationToken) -> Self {
+        self.token = token;
+        self
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.token.is_cancelled()
+    }
+
+    pub fn is_real_runner(&self) -> bool {
+        self.runner.is_real()
     }
 
     /// A dependency section's findings from its latest valid snapshot — empty
@@ -498,22 +515,30 @@ impl<'a> ResolveEnv<'a> {
     /// same manifest from multiple resolvers). `None` when the file can't be
     /// read.
     pub fn read_head(&self, path: &Path, max_bytes: usize) -> Option<String> {
+        {
+            let cache = self.head_cache.lock().unwrap();
+            if let Some(cached) = cache.values.get(path) {
+                return cached.clone();
+            }
+            if cache.values.len() >= 4096 {
+                return None;
+            }
+        }
+        let max_bytes = max_bytes.min(256 * 1024);
+        let _materialization = crate::scan::walk::listing::MaterializationGuard::enter().ok()?;
+        let result = crate::scan::read_head(path, max_bytes);
+
+        let entry_bytes = result.as_ref().map_or(0, String::len)
+            + path.as_os_str().len()
+            + std::mem::size_of::<Option<String>>()
+            + 64;
         let mut cache = self.head_cache.lock().unwrap();
         if let Some(cached) = cache.values.get(path) {
             return cached.clone();
         }
-        let max_bytes = max_bytes.min(256 * 1024);
-        if cache.values.len() >= 4096
-            || cache
-                .memory
-                .grow(max_bytes * 3 + path.as_os_str().len() * 2 + 256)
-                .is_err()
-        {
-            return None;
+        if cache.values.len() < 4096 && cache.memory.grow(entry_bytes).is_ok() {
+            cache.values.insert(path.to_path_buf(), result.clone());
         }
-        let _materialization = crate::scan::walk::listing::MaterializationGuard::enter().ok()?;
-        let result = crate::scan::read_head(path, max_bytes);
-        cache.values.insert(path.to_path_buf(), result.clone());
         result
     }
 
@@ -531,15 +556,18 @@ impl<'a> ResolveEnv<'a> {
         program: &str,
         args: &[&str],
     ) -> Option<crate::runner::CapturedBytes> {
+        if self.token.is_cancelled() {
+            return None;
+        }
         let Ok(handle) = tokio::runtime::Handle::try_current() else {
             return None;
         };
         let runner = self.runner;
+        let token = self.token.child_token();
         std::thread::scope(|scope| {
             scope
                 .spawn(move || {
                     let _guard = handle.enter();
-                    let token = tokio_util::sync::CancellationToken::new();
                     let result = handle.block_on(tokio::time::timeout(
                         Duration::from_secs(10),
                         runner.run(program, args, &token),

@@ -15,6 +15,7 @@ pub mod inventory;
 pub mod model;
 pub mod net;
 pub mod output;
+pub mod platform;
 pub mod registry;
 pub mod remedy;
 pub mod runner;

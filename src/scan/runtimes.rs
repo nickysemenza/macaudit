@@ -6,18 +6,49 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use serde_json::json;
 
+use crate::attribution::bus::ScanBus;
 use crate::model::{Finding, FindingKind, Remedy, RemedyCommand, ScannerId, Severity};
-use crate::scan::sizing::{du_blocks_shared, SharedSize};
+use crate::scan::sizing::{du_blocks_shared, size_from_trees, SharedSize};
+use crate::scan::walk::DirTree;
 use crate::scan::{ScanCtx, Scanner};
 
 #[derive(Default)]
-pub struct RuntimesScanner;
+pub struct RuntimesScanner {
+    bus: Option<Arc<ScanBus>>,
+}
 
-async fn measure_version(ctx: &ScanCtx, path: &Path) -> SharedSize {
+impl RuntimesScanner {
+    pub fn with_bus(bus: Arc<ScanBus>) -> Self {
+        Self { bus: Some(bus) }
+    }
+
+    async fn fs_trees(&self, ctx: &ScanCtx) -> Vec<Arc<DirTree>> {
+        let Some(bus) = &self.bus else {
+            return Vec::new();
+        };
+        let snapshots = bus.wait_for(&[ScannerId::Fs], ctx.gen, &ctx.token).await;
+        snapshots
+            .get(&ScannerId::Fs)
+            .map(|snap| snap.dir_trees.clone())
+            .unwrap_or_default()
+    }
+}
+
+async fn measure_version(ctx: &ScanCtx, path: &Path, fs_trees: &[Arc<DirTree>]) -> SharedSize {
+    if let Some(sized) = size_from_trees(fs_trees, path, None, false) {
+        if sized.complete {
+            return SharedSize {
+                bytes: sized.bytes,
+                externally_linked: 0,
+                complete: true,
+            };
+        }
+    }
     let root = path.to_path_buf();
     let token = ctx.token.clone();
     tokio::task::spawn_blocking(move || du_blocks_shared(&root, &|| token.is_cancelled()))
@@ -32,6 +63,7 @@ impl Scanner for RuntimesScanner {
     }
 
     async fn scan(&self, ctx: ScanCtx) -> anyhow::Result<()> {
+        let fs_trees = self.fs_trees(&ctx).await;
         let mut runtime_managers: HashMap<String, HashSet<String>> = HashMap::new();
 
         // nvm: ~/.nvm/versions/node/vX.Y.Z
@@ -42,6 +74,7 @@ impl Scanner for RuntimesScanner {
                 "nvm",
                 "node",
                 &nvm_dir.join("versions/node"),
+                &fs_trees,
                 &mut runtime_managers,
             )
             .await;
@@ -58,6 +91,7 @@ impl Scanner for RuntimesScanner {
                     "fnm",
                     "node",
                     &cand.join("node-versions"),
+                    &fs_trees,
                     &mut runtime_managers,
                 )
                 .await;
@@ -73,6 +107,7 @@ impl Scanner for RuntimesScanner {
                 "volta",
                 "node",
                 &volta_dir.join("tools/image/node"),
+                &fs_trees,
                 &mut runtime_managers,
             )
             .await;
@@ -88,6 +123,7 @@ impl Scanner for RuntimesScanner {
                     &ctx,
                     "mise",
                     &cand.join("installs"),
+                    &fs_trees,
                     &mut runtime_managers,
                 )
                 .await;
@@ -102,6 +138,7 @@ impl Scanner for RuntimesScanner {
                 &ctx,
                 "asdf",
                 &asdf_dir.join("installs"),
+                &fs_trees,
                 &mut runtime_managers,
             )
             .await;
@@ -115,6 +152,7 @@ impl Scanner for RuntimesScanner {
                 "pyenv",
                 "python",
                 &pyenv_dir.join("versions"),
+                &fs_trees,
                 &mut runtime_managers,
             )
             .await;
@@ -122,7 +160,7 @@ impl Scanner for RuntimesScanner {
 
         // rustup: ~/.rustup/toolchains/<name>, cross-referenced against
         // `rustup toolchain list` for the active default.
-        scan_rustup(&ctx, &mut runtime_managers).await;
+        scan_rustup(&ctx, &fs_trees, &mut runtime_managers).await;
 
         // Flag runtimes managed by more than one tool.
         let mut runtimes: Vec<&String> = runtime_managers.keys().collect();
@@ -165,6 +203,7 @@ async fn scan_versions_dir(
     manager: &str,
     runtime: &str,
     versions_dir: &Path,
+    fs_trees: &[Arc<DirTree>],
     runtime_managers: &mut HashMap<String, HashSet<String>>,
 ) {
     let Ok(entries) = std::fs::read_dir(versions_dir) else {
@@ -192,7 +231,7 @@ async fn scan_versions_dir(
             .file_name()
             .map(|s| s.to_string_lossy().to_string())
             .unwrap_or_default();
-        let measurement = measure_version(ctx, &path).await;
+        let measurement = measure_version(ctx, &path, fs_trees).await;
         let size = measurement.bytes;
         let key = path.to_string_lossy().to_string();
 
@@ -245,6 +284,7 @@ async fn scan_multi_runtime_manager(
     ctx: &ScanCtx,
     manager: &str,
     installs_dir: &Path,
+    fs_trees: &[Arc<DirTree>],
     runtime_managers: &mut HashMap<String, HashSet<String>>,
 ) {
     let Ok(entries) = std::fs::read_dir(installs_dir) else {
@@ -264,7 +304,7 @@ async fn scan_multi_runtime_manager(
             .file_name()
             .map(|s| s.to_string_lossy().to_string())
             .unwrap_or_default();
-        scan_versions_dir(ctx, manager, &runtime, &rd, runtime_managers).await;
+        scan_versions_dir(ctx, manager, &runtime, &rd, fs_trees, runtime_managers).await;
     }
 }
 
@@ -272,7 +312,11 @@ async fn scan_multi_runtime_manager(
 /// `rustup toolchain list` (best-effort — tolerate failure) to know which one
 /// is the active default; every other installed toolchain is flagged as
 /// likely-unused cruft.
-async fn scan_rustup(ctx: &ScanCtx, runtime_managers: &mut HashMap<String, HashSet<String>>) {
+async fn scan_rustup(
+    ctx: &ScanCtx,
+    fs_trees: &[Arc<DirTree>],
+    runtime_managers: &mut HashMap<String, HashSet<String>>,
+) {
     let rustup_dir = ctx.paths.expand("~/.rustup");
     let toolchains_dir = rustup_dir.join("toolchains");
     let Ok(entries) = std::fs::read_dir(&toolchains_dir) else {
@@ -322,7 +366,7 @@ async fn scan_rustup(ctx: &ScanCtx, runtime_managers: &mut HashMap<String, HashS
             .file_name()
             .map(|s| s.to_string_lossy().to_string())
             .unwrap_or_default();
-        let measurement = measure_version(ctx, &path).await;
+        let measurement = measure_version(ctx, &path, fs_trees).await;
         let size = measurement.bytes;
         let is_default = default_map.get(&name).copied();
         // Flag as stale only when we positively know it's not the default and
@@ -444,7 +488,7 @@ mod tests {
         let mock = crate::runner::MockCommandRunner::new();
         let (ctx, mut rx) = ctx_with(&tmp, mock);
 
-        RuntimesScanner.scan(ctx).await.unwrap();
+        RuntimesScanner::default().scan(ctx).await.unwrap();
         let findings = drain(&mut rx).await;
 
         let nvm_versions: Vec<_> = findings
@@ -484,7 +528,7 @@ mod tests {
         let mock = crate::runner::MockCommandRunner::new();
         let (ctx, mut rx) = ctx_with(&tmp, mock);
 
-        RuntimesScanner.scan(ctx).await.unwrap();
+        RuntimesScanner::default().scan(ctx).await.unwrap();
         let findings = drain(&mut rx).await;
 
         assert!(findings
@@ -512,7 +556,7 @@ mod tests {
         );
         let (ctx, mut rx) = ctx_with(&tmp, mock);
 
-        RuntimesScanner.scan(ctx).await.unwrap();
+        RuntimesScanner::default().scan(ctx).await.unwrap();
         let findings = drain(&mut rx).await;
 
         let default_tc = findings
@@ -548,7 +592,7 @@ mod tests {
         let mock = crate::runner::MockCommandRunner::new();
         let (ctx, mut rx) = ctx_with(&tmp, mock);
 
-        RuntimesScanner.scan(ctx).await.unwrap();
+        RuntimesScanner::default().scan(ctx).await.unwrap();
         assert!(rx.try_recv().is_err());
     }
 }
