@@ -1,4 +1,5 @@
 use gpui::{div, prelude::*, px, AnyElement, Context, SharedString};
+use macaudit::cleanup::{CleanupReport, Verdict, Verification};
 use macaudit::config::DeleteMode;
 
 use crate::app::MacAuditApp;
@@ -231,7 +232,7 @@ fn render_progress_dialog(
 
     let mut list = div()
         .id("prog-list")
-        .max_h(px(280.0))
+        .max_h(px(320.0))
         .overflow_y_scroll()
         .flex()
         .flex_col()
@@ -245,17 +246,50 @@ fn render_progress_dialog(
         };
         list = list.child(
             div()
+                .id(SharedString::from(format!("prog-act-{idx}")))
                 .p_2()
                 .rounded(px(5.0))
                 .bg(theme.surface_alt)
                 .flex()
-                .items_center()
-                .justify_between()
-                .gap_2()
+                .flex_col()
+                .gap(px(2.0))
                 .text_xs()
                 .child(div().text_color(theme.text).child(a.rendered.clone()))
                 .child(div().text_color(status.1).child(status.0)),
         );
+    }
+
+    if let Some(report) = run.report.as_ref().filter(|_| done) {
+        if !report.refused.is_empty() {
+            list = list.child(
+                div()
+                    .mt_2()
+                    .text_xs()
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(theme.reclaimable)
+                    .child(format!("Refused ({})", report.refused.len())),
+            );
+            for (i, r) in report.refused.iter().enumerate() {
+                list = list.child(
+                    div()
+                        .id(SharedString::from(format!("prog-ref-{i}")))
+                        .p_2()
+                        .rounded(px(5.0))
+                        .bg(theme.surface_alt)
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .text_xs()
+                        .child(
+                            div()
+                                .text_color(theme.text)
+                                .child(r.action.rendered.clone()),
+                        )
+                        .child(div().text_color(theme.reclaimable).child(r.reason.clone())),
+                );
+            }
+        }
+        list = append_verification_rows(list, "prog-ver", report, theme);
     }
 
     modal_shell(theme, 560.0)
@@ -362,6 +396,7 @@ fn render_report_dialog(
                 .child(format!("REFUSED {}: {}", r.action.rendered, r.reason)),
         );
     }
+    details = append_verification_rows(details, "rep-ver", report, theme);
 
     modal_shell(theme, 560.0)
         .child(
@@ -532,4 +567,130 @@ fn modal_btn(
         .when(enabled, |el| el.cursor_pointer().on_click(on_click))
         .child(label)
         .into_any_element()
+}
+
+fn notable_verifications(report: &CleanupReport) -> Vec<&Verification> {
+    let mut rows: Vec<&Verification> = report
+        .verification
+        .iter()
+        .filter(|v| {
+            matches!(
+                v.verdict,
+                Verdict::Regression | Verdict::StillPresent | Verdict::PreExistingFailure
+            )
+        })
+        .collect();
+    rows.sort_by_key(|v| match v.verdict {
+        Verdict::Regression => 0,
+        Verdict::StillPresent => 1,
+        Verdict::PreExistingFailure => 2,
+        _ => 3,
+    });
+    rows
+}
+
+fn verdict_label(v: Verdict) -> &'static str {
+    match v {
+        Verdict::Regression => "REGRESSION",
+        Verdict::StillPresent => "STILL PRESENT",
+        Verdict::PreExistingFailure => "pre-existing failure",
+        Verdict::Ok => "ok",
+        Verdict::RemovedAsExpected => "removed",
+        Verdict::Skipped => "skipped",
+    }
+}
+
+fn append_verification_rows(
+    mut list: gpui::Stateful<gpui::Div>,
+    id_prefix: &'static str,
+    report: &CleanupReport,
+    theme: &Theme,
+) -> gpui::Stateful<gpui::Div> {
+    let notable = notable_verifications(report);
+    if notable.is_empty() {
+        return list;
+    }
+    list = list.child(
+        div()
+            .mt_2()
+            .text_xs()
+            .font_weight(gpui::FontWeight::SEMIBOLD)
+            .text_color(theme.text_muted)
+            .child(format!("Tool verification findings ({})", notable.len())),
+    );
+    for (i, v) in notable.into_iter().enumerate() {
+        let (fg, bg) = match v.verdict {
+            Verdict::Regression | Verdict::StillPresent => (theme.warning, theme.warning_bg),
+            _ => (theme.reclaimable, theme.reclaimable_bg),
+        };
+        let detail = match &v.detail {
+            Some(d) if !d.is_empty() => format!("{} ({d})", v.check),
+            _ => v.check.clone(),
+        };
+        list = list.child(
+            div()
+                .id(SharedString::from(format!("{id_prefix}-{i}")))
+                .p_2()
+                .rounded(px(5.0))
+                .bg(theme.surface_alt)
+                .flex()
+                .flex_col()
+                .gap(px(2.0))
+                .text_xs()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(theme.text)
+                                .child(v.name.clone()),
+                        )
+                        .child(badge(verdict_label(v.verdict), fg, bg)),
+                )
+                .child(
+                    div()
+                        .text_color(theme.text_muted)
+                        .child(format!("{} — {detail}", v.key)),
+                ),
+        );
+    }
+    list
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ver(key: &str, name: &str, verdict: Verdict) -> Verification {
+        Verification {
+            key: key.into(),
+            name: name.into(),
+            check: "launchers + interpreter".into(),
+            before: Some(false),
+            after: Some(false),
+            verdict,
+            detail: None,
+        }
+    }
+
+    #[test]
+    fn notable_verifications_filter_ok_and_order_regressions_first() {
+        let report = CleanupReport {
+            verification: vec![
+                ver("npm:/a:ok", "ok-tool", Verdict::Ok),
+                ver("npm:/a:old", "broken-before", Verdict::PreExistingFailure),
+                ver("npm:/a:rem", "gone", Verdict::RemovedAsExpected),
+                ver("npm:/a:reg", "regressed", Verdict::Regression),
+                ver("npm:/a:still", "stubborn", Verdict::StillPresent),
+            ],
+            ..CleanupReport::default()
+        };
+        let notable = notable_verifications(&report);
+        let names: Vec<&str> = notable.iter().map(|v| v.name.as_str()).collect();
+        assert_eq!(names, vec!["regressed", "stubborn", "broken-before"]);
+    }
 }

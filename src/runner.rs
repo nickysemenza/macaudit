@@ -367,7 +367,7 @@ async fn execute_owned(
 ) -> anyhow::Result<CmdOutput> {
     use tokio::process::Command;
     anyhow::ensure!(!token.is_cancelled(), CommandError::Cancelled);
-    let mut cmd = Command::new(program);
+    let mut cmd = Command::new(&program);
     cmd.args(&args);
     cmd.kill_on_drop(true);
     #[cfg(unix)]
@@ -388,9 +388,14 @@ async fn execute_owned(
     cmd.stderr(std::process::Stdio::piped());
 
     let started = Instant::now();
-    let mut child = cmd
-        .spawn()
-        .map_err(|error| anyhow::Error::new(error).context("failed to spawn subprocess"))?;
+    let mut child = cmd.spawn().map_err(|error| {
+        let context = if error.kind() == std::io::ErrorKind::NotFound {
+            format!("failed to spawn `{program}` (not found on PATH)")
+        } else {
+            format!("failed to spawn `{program}`")
+        };
+        anyhow::Error::new(error).context(context)
+    })?;
     #[cfg(unix)]
     let mut group = ProcessGroup(Some(
         child.id().expect("spawned child has a pid") as libc::pid_t
@@ -860,6 +865,33 @@ mod tests {
             .unwrap();
         assert!(out.success());
         assert_eq!(out.stdout_str().trim(), "hi");
+    }
+
+    #[tokio::test]
+    async fn real_runner_missing_binary_reports_program_and_not_found_cause() {
+        let r = RealCommandRunner;
+        let err = r
+            .run(
+                "macaudit-definitely-nonexistent-binary-xyz",
+                &[],
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap_err();
+        let full = format!("{err:#}");
+        assert!(
+            full.contains("macaudit-definitely-nonexistent-binary-xyz"),
+            "missing program name in: {full}"
+        );
+        assert!(
+            full.contains("not found on PATH"),
+            "missing PATH hint in: {full}"
+        );
+        assert!(err.chain().any(|cause| {
+            cause
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound)
+        }));
     }
 
     #[cfg(unix)]
