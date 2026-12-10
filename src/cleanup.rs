@@ -1284,7 +1284,7 @@ pub async fn run_confirmed_batch(
             }
             Err(e) => {
                 failed_keys.insert(key);
-                let msg = e.to_string();
+                let msg = format!("{e:#}");
                 failed.push(ActionResult {
                     action: a.clone(),
                     message: msg.clone(),
@@ -2403,5 +2403,49 @@ mod tests {
         let s = affected_sections(&[a], &current);
         assert!(s.contains(&crate::model::ScannerId::Brew));
         assert!(s.contains(&crate::model::ScannerId::Tools));
+    }
+
+    #[tokio::test]
+    async fn failed_subprocess_action_preserves_root_cause_chain() {
+        let tmp = tempfile::tempdir().unwrap();
+        let finding =
+            Finding::new(FindingKind::CacheDir, "~/Library/pnpm", "pnpm").remedy(Remedy {
+                label: "Prune".into(),
+                command: RemedyCommand::Shell {
+                    program: "macaudit-missing-tool-for-test".into(),
+                    args: vec!["store".into(), "prune".into()],
+                },
+                reclaims_bytes: None,
+                destructive: false,
+                alternative: false,
+                guard: None,
+            });
+        let action =
+            RemedyEngine::new(DeleteMode::Trash).plan_one(finding.id, &finding.remedies[0]);
+        let mut current = BTreeMap::new();
+        current.insert(finding.id, finding);
+        let deps = ExecDeps {
+            paths: Arc::new(Paths::from_home(tmp.path())),
+            config: Arc::new(Config::default()),
+            delete_mode: DeleteMode::Trash,
+            runner: Arc::new(crate::runner::RealCommandRunner),
+            trash: Arc::new(FakeTrash(Mutex::new(Vec::new()))),
+            clipboard: Arc::new(crate::remedy::RealClipboard),
+        };
+        let confirmed = preflight_static(&[action], &current);
+        assert_eq!(confirmed.ok.len(), 1);
+        let (tx, _rx) = mpsc::channel(64);
+        let report =
+            run_confirmed_batch(confirmed, current, deps, tx, CancellationToken::new()).await;
+        assert_eq!(report.failed.len(), 1);
+        let msg = &report.failed[0].message;
+        assert!(
+            msg.contains("macaudit-missing-tool-for-test"),
+            "expected program name in failure message, got: {msg}"
+        );
+        assert!(
+            msg.contains("not found on PATH") && msg.contains("os error 2"),
+            "expected full error chain in failure message, got: {msg}"
+        );
     }
 }

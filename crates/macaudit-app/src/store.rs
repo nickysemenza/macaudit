@@ -769,7 +769,7 @@ impl AuditStore {
                         .send(ScanEvent::Failed {
                             scanner: section,
                             gen,
-                            error: err.to_string(),
+                            error: format!("{err:#}"),
                         })
                         .await;
                 }

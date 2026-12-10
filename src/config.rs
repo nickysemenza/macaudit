@@ -139,35 +139,91 @@ impl Paths {
     /// Adopt the login shell's PATH into this process, returning the entries
     /// that were added. A GUI app launched from Finder inherits launchd's
     /// minimal PATH (`/usr/bin:/bin:/usr/sbin:/sbin`), so `brew`, `docker`,
-    /// `rustup`… would silently resolve to nothing and whole sections would
-    /// come back empty. Runs `$SHELL -lc 'echo $PATH'` under a bound (the same
-    /// disclosure the Shell scanner makes: this executes the shell's startup
-    /// files); when that fails, falls back to the well-known tool prefixes.
-    /// Entries are appended, never prepended — the process's own PATH keeps
-    /// precedence.
+    /// `pnpm`, `rustup`… would fail to spawn and whole sections would come
+    /// back empty. Runs `$SHELL -ilc` (or `sh -lc`) under a bound; when that
+    /// fails, falls back to existing well-known tool directories.
+    ///
+    /// When the inherited PATH is only macOS's minimal system dirs, the
+    /// adopted PATH takes precedence (matching the user's shell so `/usr/bin`
+    /// does not shadow Homebrew/version-manager shims). Otherwise the
+    /// process's own PATH keeps precedence and missing entries are appended.
     pub fn adopt_login_shell_path(&self) -> Vec<PathBuf> {
         let probed = Self::env_shell().and_then(|sh| login_shell_path(&sh, LOGIN_SHELL_TIMEOUT));
-        let extra = probed.unwrap_or_else(|| {
-            vec![
-                PathBuf::from("/opt/homebrew/bin"),
-                PathBuf::from("/usr/local/bin"),
-                self.home.join(".cargo/bin"),
-            ]
-        });
+        let extra = probed.unwrap_or_else(|| self.fallback_path_entries());
         let current = Self::process_path();
-        let added: Vec<PathBuf> = merge_path(&current, &extra);
-        if !added.is_empty() {
-            let mut all = current;
-            all.extend(added.iter().cloned());
+        let all = compose_adopted_path(&current, &extra);
+        let added = merge_path(&current, &all);
+        if all != current {
             if let Ok(joined) = std::env::join_paths(&all) {
                 std::env::set_var("PATH", joined);
             }
         }
         added
     }
+
+    fn fallback_path_entries(&self) -> Vec<PathBuf> {
+        [
+            PathBuf::from("/opt/homebrew/bin"),
+            PathBuf::from("/opt/homebrew/sbin"),
+            PathBuf::from("/usr/local/bin"),
+            PathBuf::from("/usr/local/sbin"),
+            self.home.join(".local/bin"),
+            self.home.join(".cargo/bin"),
+            self.home.join(".bun/bin"),
+            self.home.join("Library/pnpm"),
+            self.home.join(".local/share/pnpm"),
+            self.home.join(".local/share/mise/shims"),
+            self.home.join(".asdf/shims"),
+            self.home.join(".volta/bin"),
+            self.home.join("go/bin"),
+        ]
+        .into_iter()
+        .filter(|p| p.is_dir())
+        .collect()
+    }
 }
 
 const LOGIN_SHELL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+const LOGIN_SHELL_PATH_MARKER: &str = "__MACAUDIT_PATH__";
+const MAX_LOGIN_SHELL_STDOUT: usize = 256 * 1024;
+const MINIMAL_SYSTEM_DIRS: &[&str] = &["/usr/bin", "/bin", "/usr/sbin", "/sbin"];
+
+fn login_shell_probe_args(shell_name: &str) -> Option<&'static [&'static str]> {
+    match shell_name {
+        "fish" => Some(&[
+            "-ilc",
+            "printf '\\n__MACAUDIT_PATH__%s\\n' (string join : $PATH)",
+        ]),
+        "zsh" | "bash" => Some(&["-ilc", "printf '\\n__MACAUDIT_PATH__%s\\n' \"$PATH\""]),
+        "sh" => Some(&["-lc", "printf '\\n__MACAUDIT_PATH__%s\\n' \"$PATH\""]),
+        _ => None,
+    }
+}
+
+fn is_minimal_system_path(entries: &[PathBuf]) -> bool {
+    !entries.is_empty()
+        && entries
+            .iter()
+            .all(|p| MINIMAL_SYSTEM_DIRS.iter().any(|sys| p == Path::new(sys)))
+}
+
+/// Combine `current` and `extra` without duplicates. When `current` is only
+/// launchd's minimal system PATH, `extra` goes first so user tool prefixes are
+/// not shadowed by `/usr/bin`. Otherwise `current` keeps precedence.
+fn compose_adopted_path(current: &[PathBuf], extra: &[PathBuf]) -> Vec<PathBuf> {
+    let mut merged = Vec::new();
+    let (first, second) = if is_minimal_system_path(current) {
+        (extra, current)
+    } else {
+        (current, extra)
+    };
+    for p in first.iter().chain(second.iter()) {
+        if !merged.contains(p) {
+            merged.push(p.clone());
+        }
+    }
+    merged
+}
 
 /// The entries of `extra` that `current` lacks, in order, without duplicates.
 fn merge_path(current: &[PathBuf], extra: &[PathBuf]) -> Vec<PathBuf> {
@@ -180,27 +236,53 @@ fn merge_path(current: &[PathBuf], extra: &[PathBuf]) -> Vec<PathBuf> {
     added
 }
 
+fn extract_marked_path(stdout: &str) -> Option<Vec<PathBuf>> {
+    use crate::scan::global_tools::shellpath::split_path;
+
+    let line = stdout
+        .lines()
+        .rev()
+        .find_map(|l| l.split_once(LOGIN_SHELL_PATH_MARKER).map(|(_, rest)| rest))?
+        .trim();
+    let entries = split_path(line);
+    (!entries.is_empty()).then_some(entries)
+}
+
 /// Ask a login shell for its PATH, bounded by `timeout`. `None` when the
-/// shell is unknown to `path_probe_args`, fails to spawn, exits non-zero,
-/// prints nothing, or overruns the deadline (it is killed).
+/// shell is unknown to `login_shell_probe_args`, fails to spawn, exits
+/// non-zero, prints no marker, or overruns the deadline (the process group is
+/// killed).
 fn login_shell_path(shell: &Path, timeout: std::time::Duration) -> Option<Vec<PathBuf>> {
-    use crate::scan::global_tools::shellpath::{path_probe_args, split_path};
+    use std::io::Read;
     use std::process::{Command, Stdio};
 
     let name = shell.file_name()?.to_str()?;
-    let args = path_probe_args(name)?;
-    let mut child = Command::new(shell)
-        .args(&args)
+    let args = login_shell_probe_args(name)?;
+    let mut cmd = Command::new(shell);
+    cmd.args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
+        .stderr(Stdio::null());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    let mut child = cmd.spawn().ok()?;
+    let stdout = child.stdout.take()?;
+    let reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stdout
+            .take(MAX_LOGIN_SHELL_STDOUT as u64)
+            .read_to_end(&mut buf);
+        String::from_utf8_lossy(&buf).into_owned()
+    });
     let deadline = std::time::Instant::now() + timeout;
     loop {
         match child.try_wait() {
             Ok(Some(status)) => {
                 if !status.success() {
+                    let _ = reader.join();
                     return None;
                 }
                 break;
@@ -209,18 +291,19 @@ fn login_shell_path(shell: &Path, timeout: std::time::Duration) -> Option<Vec<Pa
                 std::thread::sleep(std::time::Duration::from_millis(20));
             }
             _ => {
+                #[cfg(unix)]
+                unsafe {
+                    libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL);
+                }
                 let _ = child.kill();
                 let _ = child.wait();
+                let _ = reader.join();
                 return None;
             }
         }
     }
-    let mut out = String::new();
-    use std::io::Read;
-    child.stdout.take()?.read_to_string(&mut out).ok()?;
-    let line = out.lines().last()?.trim();
-    let entries = split_path(line);
-    (!entries.is_empty()).then_some(entries)
+    let out = reader.join().ok()?;
+    extract_marked_path(&out)
 }
 
 /// User configuration, loaded from `config.toml`. All fields optional with
@@ -526,20 +609,29 @@ mod tests {
     }
 
     #[test]
-    fn login_shell_path_does_not_execute_startup_configuration() {
+    fn login_shell_path_extracts_marked_path_past_banner_noise() {
         let dir = tempfile::tempdir().unwrap();
-        let sentinel = dir.path().join("startup-executed");
-        let rc = dir.path().join(".zshrc");
-        std::fs::write(&rc, format!("printf executed > '{}'\n", sentinel.display())).unwrap();
         let sh = stub_shell(
             dir.path(),
-            &format!(". '{}'\necho /opt/homebrew/bin:/usr/bin:", rc.display()),
+            "echo welcome banner\nprintf '\\n__MACAUDIT_PATH__/Users/dev/.local/share/nvm/bin:/opt/homebrew/bin:/usr/bin:\\n'\necho trailing noise",
         );
-        assert!(login_shell_path(&sh, std::time::Duration::from_secs(5)).is_none());
-        assert!(
-            !sentinel.exists(),
-            "shell startup configuration must not run"
+        let got = login_shell_path(&sh, std::time::Duration::from_secs(5)).unwrap();
+        assert_eq!(
+            got,
+            vec![
+                PathBuf::from("/Users/dev/.local/share/nvm/bin"),
+                PathBuf::from("/opt/homebrew/bin"),
+                PathBuf::from("/usr/bin"),
+            ]
         );
+    }
+
+    #[test]
+    fn login_shell_probe_args_support_common_shells() {
+        for shell in ["fish", "zsh", "bash", "sh"] {
+            assert!(login_shell_probe_args(shell).is_some(), "expected {shell}");
+        }
+        assert!(login_shell_probe_args("nushell").is_none());
     }
 
     #[test]
@@ -548,16 +640,63 @@ mod tests {
         let failing = stub_shell(dir.path(), "exit 3");
         assert!(login_shell_path(&failing, std::time::Duration::from_secs(5)).is_none());
 
+        let unmarked = stub_shell(dir.path(), "echo /opt/homebrew/bin");
+        assert!(login_shell_path(&unmarked, std::time::Duration::from_secs(5)).is_none());
+
         let unknown = dir.path().join("nushell");
         std::fs::copy(&failing, &unknown).unwrap();
         assert!(login_shell_path(&unknown, std::time::Duration::from_secs(5)).is_none());
 
-        let slow = stub_shell(dir.path(), "sleep 5; echo /late");
+        let slow = stub_shell(dir.path(), "sleep 5; echo __MACAUDIT_PATH__/late");
         let t = std::time::Instant::now();
         assert!(login_shell_path(&slow, std::time::Duration::from_millis(100)).is_none());
         assert!(
             t.elapsed() < std::time::Duration::from_secs(3),
             "must kill the probe"
+        );
+    }
+
+    #[test]
+    fn compose_adopted_path_gives_user_shell_precedence_over_minimal_launchd_path() {
+        let launchd = vec![
+            PathBuf::from("/usr/bin"),
+            PathBuf::from("/bin"),
+            PathBuf::from("/usr/sbin"),
+            PathBuf::from("/sbin"),
+        ];
+        let shell = vec![
+            PathBuf::from("/Users/dev/.local/share/nvm/bin"),
+            PathBuf::from("/opt/homebrew/bin"),
+            PathBuf::from("/usr/bin"),
+            PathBuf::from("/bin"),
+        ];
+        assert_eq!(
+            compose_adopted_path(&launchd, &shell),
+            vec![
+                PathBuf::from("/Users/dev/.local/share/nvm/bin"),
+                PathBuf::from("/opt/homebrew/bin"),
+                PathBuf::from("/usr/bin"),
+                PathBuf::from("/bin"),
+                PathBuf::from("/usr/sbin"),
+                PathBuf::from("/sbin"),
+            ]
+        );
+    }
+
+    #[test]
+    fn compose_adopted_path_preserves_custom_process_path_precedence() {
+        let custom = vec![PathBuf::from("/custom/bin"), PathBuf::from("/usr/bin")];
+        let shell = vec![
+            PathBuf::from("/opt/homebrew/bin"),
+            PathBuf::from("/usr/bin"),
+        ];
+        assert_eq!(
+            compose_adopted_path(&custom, &shell),
+            vec![
+                PathBuf::from("/custom/bin"),
+                PathBuf::from("/usr/bin"),
+                PathBuf::from("/opt/homebrew/bin"),
+            ]
         );
     }
 

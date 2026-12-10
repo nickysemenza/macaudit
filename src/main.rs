@@ -266,7 +266,7 @@ async fn verify_tools(
                     None,
                     Some(format!("no answer within {}s", timeout.as_secs())),
                 ),
-                Ok(Err(e)) => ("failed", None, Some(e.to_string())),
+                Ok(Err(e)) => ("failed", None, Some(format!("{e:#}"))),
                 Ok(Ok(o)) if o.success() => (
                     "ok",
                     Some(

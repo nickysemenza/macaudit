@@ -82,6 +82,15 @@ fn main() {
         }
     };
 
+    // Adopt the user's login-shell PATH before creating worker threads so
+    // Finder-launched runs can spawn Homebrew, nvm/mise/pnpm, docker, etc.
+    // Fake and explicit --home runs stay pinned to the caller's environment.
+    if !opts.fake && opts.home_override.is_none() {
+        if let Ok(paths) = macaudit::config::Paths::resolve() {
+            let _ = paths.adopt_login_shell_path();
+        }
+    }
+
     let store = match AuditStore::new(opts) {
         Ok(s) => s,
         Err(err) => {

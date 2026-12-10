@@ -51,7 +51,7 @@ impl Scanner for DockerScanner {
                 return Ok(());
             }
             Err(e) => {
-                emit_unreachable(&ctx, &e.to_string()).await;
+                emit_unreachable(&ctx, &format!("{e:#}")).await;
                 return Ok(());
             }
         };

@@ -200,10 +200,12 @@ requires it. Local builds are signed with an Apple Development certificate
 (team in `project.yml`; override `DEVELOPMENT_TEAM`, or pass
 `CODE_SIGN_IDENTITY=-` for an ad-hoc build) — macOS keys its folder-access
 grants on the signing identity, and an ad-hoc signature changes with every
-rebuild, so it would re-prompt each time. Because a Finder-launched app
-inherits launchd's
-minimal `PATH`, command resolution reflects that inherited environment;
-startup does not launch a login shell or execute user rc files. Tools are
+rebuild, so it would re-prompt each time. Because a Finder-launched app inherits launchd's
+minimal `PATH`, `MacAudit.app` adopts the user's login-shell `PATH` at startup
+(bounded by a timeout, falling back to standard Homebrew and tool bin
+directories) so `brew`, `docker`, `pnpm`, and version-manager shims resolve.
+CLI/TUI scans continue to use inherited process `PATH` without launching a
+login shell or executing user rc files. Tools are
 also discovered from filesystem metadata and explicit prefixes, without
 `npm prefix -g` probes. Mail,
 Messages, Safari and Time Machine data need **Full Disk Access** granted to
