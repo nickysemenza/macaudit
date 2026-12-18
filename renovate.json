@@ -1,4 +1,21 @@
 {
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
-  "extends": ["github>nickysemenza/renovate-config"]
+  "extends": ["github>nickysemenza/renovate-config"],
+  "packageRules": [
+    {
+      "description": "Split pre-1.0 Cargo minor and patch updates so 0.x patch fixes still flow into minor-patch",
+      "matchManagers": ["cargo"],
+      "matchCurrentVersion": "/^0\\./",
+      "separateMinorPatch": true
+    },
+    {
+      "description": "Keep pre-1.0 Cargo minor bumps out of minor-patch and behind Dependency Dashboard approval (Cargo treats 0.x minor bumps as breaking, and an unmergeable PR would consume prConcurrentLimit: 1)",
+      "matchManagers": ["cargo"],
+      "matchCurrentVersion": "/^0\\./",
+      "matchUpdateTypes": ["minor"],
+      "groupName": null,
+      "groupSlug": null,
+      "dependencyDashboardApproval": true
+    }
+  ]
 }
