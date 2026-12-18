@@ -182,7 +182,10 @@ impl MacAuditApp {
                 }
                 "f" => {
                     if matches!(self.store.nav, NavItem::Explore | NavItem::Section(_)) {
-                        self.search_input.read(cx).focus_handle(cx).focus(window);
+                        self.search_input
+                            .read(cx)
+                            .focus_handle(cx)
+                            .focus(window, cx);
                         cx.notify();
                     }
                     cx.stop_propagation();

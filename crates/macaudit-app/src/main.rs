@@ -6,11 +6,13 @@ mod theme;
 mod views;
 
 use std::path::PathBuf;
+use std::rc::Rc;
 
 use gpui::{
-    point, px, size, App, AppContext, Application, Bounds, TitlebarOptions, WindowBounds,
+    point, px, size, App, AppContext, Application, Bounds, TaskExt, TitlebarOptions, WindowBounds,
     WindowOptions,
 };
+use gpui_platform_macos::MacPlatform;
 
 use crate::app::MacAuditApp;
 use crate::store::{AppOptions, AuditStore};
@@ -99,8 +101,8 @@ fn main() {
         }
     };
 
-    Application::new().run(move |cx: &mut App| {
-        cx.on_window_closed(|cx| {
+    Application::with_platform(Rc::new(MacPlatform::new(false))).run(move |cx: &mut App| {
+        cx.on_window_closed(|cx, _| {
             if cx.windows().is_empty() {
                 cx.quit();
             }
@@ -117,9 +119,10 @@ fn main() {
             window_min_size: Some(size(px(960.0), px(620.0))),
             ..Default::default()
         };
-        let _ = cx.open_window(window_opts, |_, cx| {
+        cx.open_window(window_opts, |_, cx| {
             cx.new(|cx| MacAuditApp::new(store, cx))
-        });
+        })
+        .detach_and_log_err(cx);
         cx.activate(true);
     });
 }

@@ -123,10 +123,7 @@ fn install_owns(t: &ToolInstall, path: &Path) -> bool {
             return true;
         }
     }
-    if launchers::under(&last, &t.root) && t.manager != Manager::Pip {
-        return true;
-    }
-    false
+    launchers::under(&last, &t.root) && t.manager != Manager::Pip
 }
 
 fn owner_of(

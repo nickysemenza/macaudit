@@ -2,7 +2,7 @@
 name = "macaudit-devtools"
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.93"
+rust-version = "1.100"
 publish = false
 license = "MIT"
 description = "Dependency verification and third-party notices for MacAudit"

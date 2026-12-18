@@ -141,7 +141,7 @@ impl Render for TextInput {
             .on_mouse_down(
                 gpui::MouseButton::Left,
                 cx.listener(|this, _, window, cx| {
-                    this.focus.focus(window);
+                    this.focus.focus(window, cx);
                     cx.notify();
                 }),
             )

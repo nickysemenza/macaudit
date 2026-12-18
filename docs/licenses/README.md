@@ -45,27 +45,27 @@ copyright notices are in that original upstream file, not a `LICENSE` file.
 Every selected `.crate` archive SHA-256 in `manifest.json` is checked against
 `Cargo.lock` by `cargo devtools third-party-notices`. Packages that publish
 `.cargo_vcs_info.json` are pinned to their recorded commit SHA; legacy crates
-without `.cargo_vcs_info.json` (`winapi-*-pc-windows-gnu@0.4.0`, `block@0.1.6`,
-`leak@0.1.2`, `leaky-cow@0.1.1`, `mac@0.1.1`, `malloc_buf@0.0.6`) are matched
-to their corresponding upstream commits in `manifest.json`.
+without `.cargo_vcs_info.json` (`winapi-*-pc-windows-gnu@0.4.0`, `dwrote@0.11.5`,
+`pathfinder_geometry@0.5.1`, `seahash@4.1.0`) are matched to their corresponding
+upstream commits in `manifest.json`.
 
-Shared family files (`jni*`, `wezterm`, `lyon*`, `rust-ctor`, `pathfinder`,
-`profiling`, `stacksafe`) are reused only where the upstream texts are
+Shared family files (`accesskit`, `jni*`, `wezterm`, `lyon*`, `objc2`,
+`pathfinder`, `profiling`) are reused only where the upstream texts are
 byte-identical across their recorded revisions. License/notice files are copied
 verbatim without adding copyright holders, dates, headers, or substituted
 license templates. Provenance lives in `manifest.json`, not inside those files.
 
 ## Unverifiable full-text cases
 
-`objc2@0.6.5`, `objc2-encode@4.1.0`, and `objc2-foundation@0.3.2` each declare
-MIT; at their pinned revisions `LICENSE.md` explains licensing and Apple
-SDK-derived code without including full MIT terms or a copyright notice.
-Likewise, `block@0.1.6`, `dwrote@0.11.5`, `leak@0.1.2`, `leaky-cow@0.1.1`, and
-`mac@0.1.1` omit standalone `LICENSE` files in their upstream repositories, so
-their upstream `README.md` notices are preserved verbatim. All of these entries
-are explicitly marked `notice-only` in `manifest.json` and emit a visible
-limitation notice in `THIRD-PARTY-NOTICES.txt`. No generic license template or
-invented attribution is substituted.
+The `madsmtm/objc2` crates that ship `LICENSE.md` (`block2@0.6.2`,
+`dispatch2@0.3.1`, `objc2@0.6.5`, `objc2-encode@4.1.0`, and the `0.3.2`
+`objc2-*` framework crates) explain licensing and Apple SDK-derived code in
+`LICENSE.md` without including full license terms or a copyright notice.
+Likewise, `dwrote@0.11.5` omits a standalone `LICENSE` file in its upstream
+repository, so its upstream `README.md` notice is preserved verbatim. All of
+these entries are explicitly marked `notice-only` in `manifest.json` and emit a
+visible limitation notice in `THIRD-PARTY-NOTICES.txt`. No generic license
+template or invented attribution is substituted.
 
 ## Updating
 

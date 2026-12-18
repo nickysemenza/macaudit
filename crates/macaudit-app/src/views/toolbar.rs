@@ -106,7 +106,7 @@ pub fn render_toolbar(
                             input.set_value(current, cx);
                         });
                         this.store.modal = Some(ModalKind::CustomRoot);
-                        this.root_input.read(cx).focus_handle(cx).focus(window);
+                        this.root_input.read(cx).focus_handle(cx).focus(window, cx);
                         cx.notify();
                     }),
                 )),
