@@ -61,7 +61,7 @@ fn target_directory_prints_only_metadata_target_and_uses_locked_no_deps() {
 fn dependency_check_reports_sorted_inventory_and_exits_nonzero_on_failures() {
     let fixture = Fixture::new(
         json!({"packages": [
-            {"name": "zeta", "version": "1.0.0", "source": "registry+example", "rust_version": "1.94", "manifest_path": "Cargo.toml"},
+            {"name": "zeta", "version": "1.0.0", "source": "registry+example", "rust_version": "1.101", "manifest_path": "Cargo.toml"},
             {"name": "alpha", "version": "1.0.0", "source": null, "license": "MIT", "manifest_path": "Cargo.toml"}
         ]}),
         None,
@@ -71,7 +71,7 @@ fn dependency_check_reports_sorted_inventory_and_exits_nonzero_on_failures() {
     assert_eq!(result.stdout, b"alpha 1.0.0\tMIT\nzeta 1.0.0\tworkspace\n");
     assert_eq!(
         result.stderr,
-        b"zeta 1.0.0 requires Rust 1.94\nzeta 1.0.0 has no declared license\n"
+        b"zeta 1.0.0 requires Rust 1.101\nzeta 1.0.0 has no declared license\n"
     );
     assert_eq!(
         fixture.arguments(),
@@ -89,7 +89,7 @@ fn dependency_check_success_preserves_summary() {
     assert!(result.status.success());
     assert_eq!(
         result.stdout,
-        b"Verified 0 resolved packages against Rust 1.93 and declared licenses\n"
+        b"Verified 0 resolved packages against Rust 1.100 and declared licenses\n"
     );
     assert!(result.stderr.is_empty());
 }

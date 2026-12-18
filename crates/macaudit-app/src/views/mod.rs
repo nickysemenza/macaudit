@@ -98,7 +98,7 @@ pub fn segmented_bar(
             bar = bar.child(
                 div()
                     .h_full()
-                    .flex_grow()
+                    .flex_grow_1()
                     .w(gpui::relative(frac))
                     .bg(*color),
             );

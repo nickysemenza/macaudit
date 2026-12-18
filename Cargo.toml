@@ -8,7 +8,7 @@ name = "macaudit"
 # `macaudit --version` follows the tag and this line never needs bumping.
 version = "0.0.0"
 edition = "2021"
-rust-version = "1.93"
+rust-version = "1.100"
 description = "A 'why is my Mac like this' audit TUI"
 license = "MIT"
 repository = "https://github.com/nickysemenza/macaudit"
@@ -46,8 +46,6 @@ humansize = "2.1.3"
 unicode-width = { version = "0.2", optional = true }
 toml = "1.2.1"
 async-trait = "0.1.89"
-slotmap = "=1.1.1"
-crossbeam-channel = "=0.5.17"
 tracing = "=0.1.45"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 thiserror = "2"

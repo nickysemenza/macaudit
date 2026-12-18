@@ -7,6 +7,9 @@ pub(crate) struct Report {
     pub failures: Vec<String>,
 }
 
+const MSRV: [u64; 3] = [1, 100, 0];
+const MSRV_LABEL: &str = "1.100";
+
 fn supported_version(minimum: &str) -> Result<bool> {
     let mut version = [0_u64; 3];
     for (index, part) in minimum.split('.').enumerate() {
@@ -18,7 +21,7 @@ fn supported_version(minimum: &str) -> Result<bool> {
         }
         version[index] = part.parse()?;
     }
-    Ok(version <= [1, 93, 0])
+    Ok(version <= MSRV)
 }
 
 pub(crate) fn check(metadata: &Metadata, licenses: bool) -> Result<Report> {
@@ -62,7 +65,7 @@ pub(crate) fn check(metadata: &Metadata, licenses: bool) -> Result<Report> {
     }
     if !licenses && failures.is_empty() {
         output.push_str(&format!(
-            "Verified {} resolved packages against Rust 1.93 and declared licenses\n",
+            "Verified {} resolved packages against Rust {MSRV_LABEL} and declared licenses\n",
             metadata.packages.len()
         ));
     }
@@ -76,24 +79,24 @@ mod tests {
 
     #[test]
     fn compares_all_version_components_at_the_msrv_boundary() {
-        for minimum in ["0.99", "1", "1.9", "1.92.999", "1.93", "1.93.0"] {
+        for minimum in ["0.99", "1", "1.9", "1.99.999", "1.100", "1.100.0"] {
             assert!(supported_version(minimum).unwrap(), "{minimum}");
         }
-        for minimum in ["1.93.1", "1.93.999", "1.94", "1.100.0", "2.0", "93.1"] {
+        for minimum in ["1.100.1", "1.100.999", "1.101", "1.120.0", "2.0", "100.1"] {
             assert!(!supported_version(minimum).unwrap(), "{minimum}");
         }
         for minimum in [
             "",
             "invalid",
             "1.invalid",
-            "1.93-beta",
-            "1.93.0-beta.1",
-            "1.92.invalid",
-            "1.92.0.extra",
-            "1.93.0+metadata",
+            "1.100-beta",
+            "1.100.0-beta.1",
+            "1.99.invalid",
+            "1.99.0.extra",
+            "1.100.0+metadata",
             "1..0",
-            "1.93.",
-            "+1.93.0",
+            "1.100.",
+            "+1.100.0",
         ] {
             assert!(supported_version(minimum).is_err(), "{minimum}");
         }
@@ -102,7 +105,7 @@ mod tests {
     #[test]
     fn sorts_inventory_and_aggregates_graph_failures() {
         let metadata: Metadata = serde_json::from_value(json!({"packages": [
-            {"name": "zeta", "version": "2.0", "source": "registry+example", "rust_version": "1.94", "license": null, "manifest_path": "zeta/Cargo.toml"},
+            {"name": "zeta", "version": "2.0", "source": "registry+example", "rust_version": "1.101", "license": null, "manifest_path": "zeta/Cargo.toml"},
             {"name": "alpha", "version": "1.9", "source": "registry+example", "license_file": "COPYING", "manifest_path": "alpha/Cargo.toml"},
             {"name": "rusqlite", "version": "0.1", "source": null, "manifest_path": "rusqlite/Cargo.toml"},
             {"name": "alpha", "version": "1.10", "source": null, "license": "MIT", "manifest_path": "alpha/Cargo.toml"}
@@ -115,7 +118,7 @@ mod tests {
         assert_eq!(
             report.failures,
             [
-                "zeta 2.0 requires Rust 1.94",
+                "zeta 2.0 requires Rust 1.101",
                 "zeta 2.0 has no declared license",
                 "persistent rusqlite dependency remains in the resolved graph"
             ]
@@ -127,29 +130,29 @@ mod tests {
     fn accepts_workspace_packages_and_declared_external_license_files() {
         let metadata: Metadata = serde_json::from_value(json!({"packages": [
             {"name": "workspace", "version": "0.1", "source": null, "manifest_path": "Cargo.toml"},
-            {"name": "external", "version": "0.1", "source": "git+example", "rust_version": "1.93", "license": "", "license_file": "LICENSE.txt", "manifest_path": "external/Cargo.toml"}
+            {"name": "external", "version": "0.1", "source": "git+example", "rust_version": "1.100", "license": "", "license_file": "LICENSE.txt", "manifest_path": "external/Cargo.toml"}
         ]})).unwrap();
         let report = check(&metadata, false).unwrap();
         assert!(report.failures.is_empty());
         assert_eq!(
             report.output,
-            "Verified 2 resolved packages against Rust 1.93 and declared licenses\n"
+            "Verified 2 resolved packages against Rust 1.100 and declared licenses\n"
         );
     }
 
     #[test]
     fn rejects_patch_versions_above_the_floor_and_malformed_patch_suffixes() {
         let mut metadata: Metadata = serde_json::from_value(json!({"packages": [
-            {"name": "external", "version": "0.1", "source": "registry+example", "rust_version": "1.93.1", "license": "MIT", "manifest_path": "Cargo.toml"}
+            {"name": "external", "version": "0.1", "source": "registry+example", "rust_version": "1.100.1", "license": "MIT", "manifest_path": "Cargo.toml"}
         ]})).unwrap();
         assert_eq!(
             check(&metadata, false).unwrap().failures,
-            ["external 0.1 requires Rust 1.93.1"]
+            ["external 0.1 requires Rust 1.100.1"]
         );
-        metadata.packages[0].rust_version = Some("1.92.invalid".to_owned());
+        metadata.packages[0].rust_version = Some("1.99.invalid".to_owned());
         assert!(check(&metadata, false)
             .unwrap_err()
             .to_string()
-            .starts_with("Invalid Rust version for external 0.1: 1.92.invalid:"));
+            .starts_with("Invalid Rust version for external 0.1: 1.99.invalid:"));
     }
 }
