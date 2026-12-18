@@ -48,7 +48,7 @@ toml = "1.2.1"
 async-trait = "0.1.89"
 slotmap = "=1.1.1"
 crossbeam-channel = "=0.5.17"
-tracing = "=0.1.44"
+tracing = "=0.1.45"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 thiserror = "2"
 
