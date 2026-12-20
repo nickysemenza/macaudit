@@ -66,7 +66,9 @@ Configuration is optional, explicit and read-only: pass `--config FILE`.
   you asked for), origin from Homebrew's own `installed_on_request` flag,
   and a batch removal preview that separates packages still needed by
   something you keep, predicted orphans, and Homebrew-confirmed
-  `autoremove` candidates.
+  `autoremove` candidates. Each row also lists the commands it exports, its
+  opt-in shell-history evidence, and — for casks whose declared app bundle
+  is absent from disk — a factual `app missing` flag.
 - **Ownership-aware cleanup.** Marked removals are re-checked against a
   fresh scan right before they run, executed dependents-first with
   manager-native commands and verified afterwards. Results stay in memory.
@@ -129,7 +131,10 @@ packages touched, no settings changed. Honest fine print on what a scan
   it ever executes. You always see exactly what will run.
 - **Deletions default to Trash**, not `rm -rf`. Pass `--rm` if you want real
   deletion instead; that choice is explicit, global, and visible in every
-  rendered command.
+  rendered command. The one exception is the `Trash` row in Disk, whose
+  `Empty Trash (permanent)` remedy permanently deletes what is already in
+  `~/.Trash` via a shown literal `find … -mindepth 1 -delete` command
+  (moving Trash to Trash would not free anything).
 - **Cleanups are guarded, not just previewed.** Every destructive tool or
   Homebrew remedy carries an ownership guard that is re-evaluated against a
   fresh scan after you confirm and before anything runs (one `brew info`
@@ -316,7 +321,7 @@ offline = false                  # disable all network access (overridden by --o
 github_max_checks_per_scan = 10  # max GitHub release lookups per scan
 
 [tools]
-shell_history_evidence = false   # opt in: per-command counts + last-used dates only, never raw history
+shell_history_evidence = false   # opt in: per-command counts + last-used dates only, never raw history (Tools + Brew)
 project_roots = []               # repos to correlate against; empty -> [scan] roots -> $HOME
 project_max_depth = 6            # how deep below a root to look for manifests
 project_time_budget_secs = 10    # correlation stops (and says so) past this
@@ -340,9 +345,9 @@ include_apple_python = true      # /Library/Python sites: inventory only, never 
 |---|---|
 | Resource Health | Manual CPU load, memory pressure/compression, swap, and current high-CPU/RAM processes. Root Disk explicitly distinguishes raw APFS free space from macOS available capacity, which includes purgeable space. It names the count of local Time Machine snapshots, but does not invent a byte size for them: macOS does not report a reliable per-snapshot or aggregate total. It is a point-in-time view, not a background monitor. |
 | Apps | Installed applications, classified System / User / cask-managed / App Store / Unmanaged, with arch (Intel/Rosetta) and code-signing info. |
-| Brew | Installed formulae and casks as an origin-grouped dependency explorer (explicitly installed / installed as dependency / unknown origin / autoremove candidates / casks) built from `brew info --json=v2 --installed` install receipts; `d` flips between *needs* and *needed by*, direct and transitive rows are distinguished, cask `depends_on` and `binary` artifacts are included. Origin comes from Homebrew's `installed_on_request` flag — a leaf is never assumed to be user-requested or unneeded; `brew autoremove --dry-run` provides the confirmed-orphan signal. Uninstall remedies exist only for packages nothing installed still needs (never `--ignore-dependencies`); outdated packages keep `brew upgrade`. |
+| Brew | Installed formulae and casks as an origin-grouped dependency explorer (explicitly installed / installed as dependency / unknown origin / autoremove candidates / casks) built from `brew info --json=v2 --installed` install receipts; `d` flips between *needs* and *needed by*, direct and transitive rows are distinguished, cask `depends_on` and `binary` artifacts are included. Origin comes from Homebrew's `installed_on_request` flag — a leaf is never assumed to be user-requested or unneeded; `brew autoremove --dry-run` provides the confirmed-orphan signal. Commands come from each keg's `bin/`/`sbin/` and each cask's `binary` artifacts; with `shell_history_evidence`, per-command counts and last-used dates are shown as supporting evidence only. A cask whose declared `app` artifact is absent from disk is flagged `app missing` (factual; never auto-removed). Uninstall remedies exist only for packages nothing installed still needs (never `--ignore-dependencies`); outdated packages keep `brew upgrade`. |
 | Global Tools | Every installation by npm, pnpm (hashed `global/v<N>` and legacy `global/<N>` layouts), cargo, pipx, uv, pip (Homebrew, Apple and user site-packages) and bun, keyed by manager + install root + package so two copies stay distinct and stable across scans. Per installation: version (or `unknown`), interpreter/runtime and whether it still exists, exported commands, launchers and their targets, resolution through inherited process PATH, ownership, project evidence, and a classification. Includes one row per command name (inherited-PATH resolution with every candidate and its owner) and a coverage row per manager. |
-| Disk | A bulk-enumeration parallel walk of the selected root (Home by default; Boot Volume or an arbitrary folder explicitly selected). The compact directory arena retains allocation, logical size, unique-file counts and coverage, while bounded largest-file summaries and live folder observations support exploration. Descendant symlinks and mount boundaries are not followed. Shared hardlink allocation has deterministic ownership; APFS shared extents can make actual reclaim smaller. Unreadable, dataless, excluded or resource-limited paths remain explicitly incomplete. The treemap uses scanned totals and residual/Other buckets; separately observed folder files never change its denominator. Build artifacts, packages and known cache findings preserve existing guarded, findings-only remediation. |
+| Disk | A bulk-enumeration parallel walk of the selected root (Home by default; Boot Volume or an arbitrary folder explicitly selected). The compact directory arena retains allocation, logical size, unique-file counts and coverage, while bounded largest-file summaries and live folder observations support exploration. Descendant symlinks and mount boundaries are not followed. Shared hardlink allocation has deterministic ownership; APFS shared extents can make actual reclaim smaller. Unreadable, dataless, excluded or resource-limited paths remain explicitly incomplete. The treemap uses scanned totals and residual/Other buckets; separately observed folder files never change its denominator. Build artifacts, packages and known cache findings preserve existing guarded, findings-only remediation. `~/.Trash` is its own Storage category and cleanup row (sized, with a permanent `Empty Trash` command), and regenerable tool caches outside `~/Library/Caches` (`~/.cache/gh`, `~/.cache/codex-runtimes`, `~/.cache/pre-commit`, `~/.bundle/cache`, `~/.xcodegen/cache`, `~/.config/sentry/cache`, `~/.grok/marketplace-cache`) are sized as trashable cache rows. |
 | Projects | One row per project (a non-vendored git repo root, or a directory with a project manifest outside any repo; linked worktrees and monorepo packages fold into their repo) with **exclusive / shared / reach / baseline** bytes, a breakdown by resource kind, and the live processes and listening ports whose working directory is inside it. Every entry names the evidence that linked it. Synthetic rows: **Baseline** (ecosystem-wide resources like the default toolchain that would remain with zero projects), **Unattributed** (an orphaned DerivedData entry whose workspace was deleted, a session whose cwd is gone — each with the reason), and **Coverage**. |
 | App Storage | One row per owner — `.app` bundles under `/Applications`, `~/Applications` and `/System/Applications` (helpers fold into their outer bundle, casks into their app), Homebrew formulae, Homebrew itself, and global dev tools — with the same four numbers and a breakdown of every `~/Library/{Application Support,Caches,Containers,Group Containers,Logs,HTTPStorages,WebKit,Preferences,…}`, dotdir, cache and well-known data location (Photos library, Mail, Messages, iCloud Drive, `~/Library/Developer`) linked to it. |
 | Daemons | LaunchAgents/LaunchDaemons, flagging orphaned entries whose binary no longer exists. |
@@ -425,8 +430,9 @@ What the section answers, and how honestly:
 - **Shell history is opt-in and aggregated.** With
   `shell_history_evidence = true`, only per-command invocation counts and
   the most recent timestamp are recorded, for command names the scan already
-  knows; raw lines, arguments and anything secret-shaped never leave the
-  parser, and a match is supporting evidence only.
+  knows (Global Tools and Homebrew formulae/casks); raw lines, arguments and
+  anything secret-shaped never leave the parser, and a match is supporting
+  evidence only.
 
 ## Cleanup workflow
 
@@ -474,6 +480,13 @@ confirm dialog is rebuilt so it can never reference a stale target.
   of shell type. Tools outside that PATH can still be discovered from
   filesystem metadata or explicit prefixes; no user rc or npm prefix probe
   is run.
+- Homebrew usage evidence is supporting only: shell history misses
+  invocations by agents, scripts and GUI launchers, and macOS APFS does not
+  update access times reliably. macaudit deliberately does not treat
+  Spotlight's `kMDItemLastUsedDate` as a last-used signal because it can be
+  absent for running apps. Cask `app missing` checks cover declared `app`
+  artifacts only — CLI-only casks, fonts and `pkg` installers are not
+  judged.
 
 ## Cutting a release
 
