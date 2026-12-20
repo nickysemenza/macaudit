@@ -1,5 +1,5 @@
 use gpui::{div, prelude::*, px, AnyElement, ClipboardItem, Context, SharedString};
-use macaudit::model::Finding;
+use macaudit::model::{Finding, FindingKind};
 
 use crate::app::MacAuditApp;
 use crate::fmt;
@@ -145,6 +145,10 @@ fn render_finding_inspector(
         meta_box = meta_box.child(kv_row("Coverage", cov.clone(), theme));
     }
     scroll = scroll.child(meta_box);
+
+    if let Some(evidence) = brew_evidence_box(f, theme) {
+        scroll = scroll.child(evidence);
+    }
 
     // Path + actions
     if let Some(path) = &f.path {
@@ -401,6 +405,90 @@ fn render_finding_inspector(
     }
 
     scroll.into_any_element()
+}
+
+/// Brew rows carry supporting evidence beyond the generic finding fields:
+/// exported commands, opt-in shell-history counts, and missing app artifacts.
+fn brew_evidence_box(f: &Finding, theme: &Theme) -> Option<AnyElement> {
+    if !matches!(f.kind, FindingKind::BrewFormula | FindingKind::BrewCask) {
+        return None;
+    }
+    let commands = f.meta_strs("commands");
+    let history = f.meta.get("history");
+    let missing = f
+        .meta
+        .get("artifact_missing")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let missing_paths = f.meta_strs("missing_app_paths");
+    let history_enabled = history.is_some_and(|h| h.is_object());
+    if !missing && commands.is_empty() && !history_enabled {
+        return None;
+    }
+
+    let mut rows = Vec::new();
+    if missing {
+        rows.push(kv_row(
+            "App artifact",
+            "missing — no installed app at the recorded path",
+            theme,
+        ));
+        if !missing_paths.is_empty() {
+            rows.push(kv_row("Missing paths", missing_paths.join(", "), theme));
+        }
+    }
+    if !commands.is_empty() {
+        const MAX: usize = 8;
+        let text = if commands.len() <= MAX {
+            commands.join(", ")
+        } else {
+            format!(
+                "{} +{} more",
+                commands[..MAX].join(", "),
+                commands.len() - MAX
+            )
+        };
+        rows.push(kv_row("Commands", text, theme));
+    }
+    if let Some(h) = history {
+        let text = if h.is_object() {
+            let parts: Vec<String> = h
+                .as_object()
+                .map(|o| {
+                    o.iter()
+                        .map(|(k, v)| {
+                            format!(
+                                "{k}: {}×",
+                                v.get("count").and_then(|c| c.as_u64()).unwrap_or(0)
+                            )
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            if parts.is_empty() {
+                "no invocations recorded".to_string()
+            } else {
+                parts.join(", ")
+            }
+        } else {
+            "disabled ([tools] shell_history_evidence)".to_string()
+        };
+        rows.push(kv_row("Shell history", text, theme));
+    }
+
+    let mut box_el = div()
+        .p_3()
+        .rounded_lg()
+        .bg(theme.surface)
+        .border_1()
+        .border_color(theme.border_subtle)
+        .flex()
+        .flex_col()
+        .gap_2();
+    for row in rows {
+        box_el = box_el.child(row);
+    }
+    Some(box_el.into_any_element())
 }
 
 fn render_explore_inspector(
