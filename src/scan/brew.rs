@@ -35,9 +35,12 @@ use serde_json::json;
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 
-use crate::brewgraph::{parse_autoremove_dry_run, BrewGraph, InfoRoot, InstallReason, NodeKind};
+use crate::brewgraph::{
+    parse_autoremove_dry_run, BrewGraph, CaskInfo, InfoRoot, InstallReason, NodeKind,
+};
 use crate::model::{Finding, FindingKind, Guard, Remedy, RemedyCommand, ScannerId, Severity};
 use crate::runner::{CmdOutput, CommandError};
+use crate::scan::global_tools::history::{self, HistoryStat};
 use crate::scan::sizing::{du_blocks_shared, SharedSize};
 use crate::scan::{report_command_error, run_command, ScanCtx, Scanner};
 use crate::size_cache::{CachedSize, SizeSnapshot};
@@ -47,6 +50,97 @@ const SIZE_CONCURRENCY: usize = 4;
 
 #[derive(Default)]
 pub struct BrewScanner;
+
+/// Supporting usage evidence for the Brew explorer, never a removal verdict.
+#[derive(Default)]
+struct BrewUsage {
+    /// Command names exported by each formula's keg (`bin/` + `sbin/`).
+    formula_commands: BTreeMap<String, Vec<String>>,
+    /// Command names exported by each cask's `binary` artifacts.
+    cask_commands: BTreeMap<String, Vec<String>>,
+    /// Aggregated per-command shell history when
+    /// `[tools] shell_history_evidence` is opted in.
+    history: Option<BTreeMap<String, HistoryStat>>,
+}
+
+/// Executable names directly inside `dir` (the keg's `bin/` or `sbin/`).
+fn command_names_in(dir: &Path) -> Vec<String> {
+    let Ok(read) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut names: Vec<String> = read
+        .flatten()
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .filter(|name| !name.starts_with('.'))
+        .collect();
+    names.sort();
+    names.dedup();
+    names
+}
+
+/// Command names a cask exposes through `binary` artifacts (the target's
+/// basename when Homebrew links one, else the source basename).
+fn cask_command_names(cask: Option<&CaskInfo>) -> Vec<String> {
+    let mut names: Vec<String> = cask
+        .map(|c| {
+            c.binaries()
+                .into_iter()
+                .filter_map(|(source, target)| {
+                    target
+                        .as_deref()
+                        .unwrap_or(&source)
+                        .rsplit('/')
+                        .next()
+                        .filter(|name| !name.is_empty())
+                        .map(str::to_string)
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    names.sort();
+    names.dedup();
+    names
+}
+
+/// The `history` meta object for one package: `null` when the evidence flag
+/// is off, else command → `{count, last_used}` for commands seen in history.
+fn history_meta(
+    commands: &[String],
+    history: Option<&BTreeMap<String, HistoryStat>>,
+) -> serde_json::Value {
+    match history {
+        None => serde_json::Value::Null,
+        Some(stats) => {
+            let mut map = serde_json::Map::new();
+            for command in commands {
+                if let Some(stat) = stats.get(command) {
+                    if let Ok(value) = serde_json::to_value(stat) {
+                        map.insert(command.clone(), value);
+                    }
+                }
+            }
+            serde_json::Value::Object(map)
+        }
+    }
+}
+
+/// App paths that are all missing — only a cask whose declared `app`
+/// artifacts are absent from disk qualifies. Empty paths (CLI-only casks,
+/// pkg installers, fonts) are never judged.
+fn missing_app_paths(
+    app_paths: &[String],
+    mut exists: impl FnMut(&str) -> bool,
+) -> Option<Vec<String>> {
+    if app_paths.is_empty() {
+        return None;
+    }
+    let missing: Vec<String> = app_paths
+        .iter()
+        .filter(|path| !exists(path))
+        .cloned()
+        .collect();
+    (!missing.is_empty() && missing.len() == app_paths.len()).then_some(missing)
+}
 
 async fn brew(ctx: &ScanCtx, args: &[&str]) -> Result<Option<CmdOutput>, CommandError> {
     match run_command(ctx, "brew", args, BREW_TIMEOUT).await {
@@ -151,7 +245,13 @@ fn upgrade_remedy(current: &str, args: Vec<String>) -> Remedy {
 }
 
 /// Build the finding for one formula from the graph.
-fn formula_finding(graph: &BrewGraph, id: &str, prefix: Option<&Path>) -> Finding {
+fn formula_finding(
+    graph: &BrewGraph,
+    id: &str,
+    prefix: Option<&Path>,
+    commands: &[String],
+    history: Option<&BTreeMap<String, HistoryStat>>,
+) -> Finding {
     let node = graph.get(id).expect("id from graph");
     let reason = node.reason();
     let auto = graph.autoremove.as_ref().map(|set| set.contains(id));
@@ -249,6 +349,8 @@ fn formula_finding(graph: &BrewGraph, id: &str, prefix: Option<&Path>) -> Findin
                 "uncertain_orphans": preview.uncertain_orphans,
             },
             "graph_caveats": graph.caveats,
+            "commands": commands,
+            "history": history_meta(commands, history),
             "completeness": "full",
             "group": origin_group(reason, auto == Some(true)),
         }));
@@ -283,7 +385,14 @@ fn formula_finding(graph: &BrewGraph, id: &str, prefix: Option<&Path>) -> Findin
     f
 }
 
-fn cask_finding(graph: &BrewGraph, info: &InfoRoot, id: &str) -> Finding {
+fn cask_finding(
+    graph: &BrewGraph,
+    info: &InfoRoot,
+    id: &str,
+    commands: &[String],
+    history: Option<&BTreeMap<String, HistoryStat>>,
+    missing_apps: Option<&Vec<String>>,
+) -> Finding {
     let node = graph.get(id).expect("id from graph");
     let token = node.name.clone();
     let cask = info.casks.iter().find(|c| c.token == token);
@@ -328,9 +437,12 @@ fn cask_finding(graph: &BrewGraph, info: &InfoRoot, id: &str) -> Finding {
     if let Some(desc) = &node.description {
         detail.push_str(&format!(" · {desc}"));
     }
+    if missing_apps.is_some() {
+        detail.push_str(" · app bundle missing");
+    }
     let mut f = Finding::new(FindingKind::BrewCask, &token, token.clone())
         .detail(detail)
-        .severity(if node.outdated {
+        .severity(if node.outdated || missing_apps.is_some() {
             Severity::Attention
         } else {
             Severity::Info
@@ -342,7 +454,11 @@ fn cask_finding(graph: &BrewGraph, info: &InfoRoot, id: &str) -> Finding {
             "version": node.version,
             "description": node.description,
             "app_paths": app_paths,
+            "missing_app_paths": missing_apps,
+            "artifact_missing": missing_apps.is_some(),
             "binaries": binaries,
+            "commands": commands,
+            "history": history_meta(commands, history),
             "depends_on": { "formula": formula_deps, "cask": cask_deps },
             "cask_dependents": cask_dependents,
             "outdated": node.outdated,
@@ -483,7 +599,14 @@ impl Scanner for BrewScanner {
 
         // Cellar sizes: cached when fresh, else measured concurrently and
         // re-emitted (same upsert rule as Disk/Git).
-        let prefix = brew_prefix();
+        let prefix = ctx
+            .config
+            .tools
+            .homebrew_prefix
+            .as_ref()
+            .map(|p| ctx.paths.expand(p))
+            .filter(|p| p.join("Cellar").is_dir() || p.join("lib").is_dir())
+            .or_else(brew_prefix);
         let cache_load = ctx.paths.size_cache.clone();
         let cache: SizeSnapshot =
             tokio::task::spawn_blocking(move || cache_load.load_all().unwrap_or_default())
@@ -523,6 +646,77 @@ impl Scanner for BrewScanner {
             }
         }
 
+        // Usage evidence: command names come from each keg's bin/sbin and
+        // each cask's binary artifacts; shell history is opt-in supporting
+        // evidence only (it misses agent/script use and is never a removal
+        // verdict). Missing app artifacts are a factual filesystem check.
+        let mut usage = BrewUsage {
+            cask_commands: info
+                .casks
+                .iter()
+                .map(|cask| {
+                    (
+                        format!("cask:{}", cask.token),
+                        cask_command_names(Some(cask)),
+                    )
+                })
+                .collect(),
+            ..BrewUsage::default()
+        };
+        let formula_kegs: Vec<(String, String, String)> = formula_ids
+            .iter()
+            .filter_map(|id| {
+                let node = graph.get(id)?;
+                let version = node.version.clone()?;
+                Some((id.clone(), node.name.clone(), version))
+            })
+            .collect();
+        let prefix_for_usage = prefix.clone();
+        let formula_commands = tokio::task::spawn_blocking(move || {
+            let mut map = BTreeMap::new();
+            for (id, name, version) in formula_kegs {
+                let mut commands = Vec::new();
+                if let Some(prefix) = &prefix_for_usage {
+                    let keg = prefix.join("Cellar").join(&name).join(&version);
+                    commands.extend(command_names_in(&keg.join("bin")));
+                    commands.extend(command_names_in(&keg.join("sbin")));
+                }
+                commands.sort();
+                commands.dedup();
+                map.insert(id, commands);
+            }
+            map
+        })
+        .await
+        .unwrap_or_default();
+        usage.formula_commands = formula_commands;
+        if ctx.config.tools.shell_history_evidence {
+            let known: BTreeSet<String> = usage
+                .formula_commands
+                .values()
+                .flatten()
+                .chain(usage.cask_commands.values().flatten())
+                .cloned()
+                .collect();
+            let home = ctx.paths.home.clone();
+            usage.history = Some(
+                tokio::task::spawn_blocking(move || history::aggregate(&home, &known))
+                    .await
+                    .unwrap_or_default(),
+            );
+        }
+        let mut missing_apps: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        if ctx.runner.is_real() {
+            for cask in &info.casks {
+                let paths = cask.app_paths();
+                if let Some(missing) =
+                    missing_app_paths(&paths, |path| ctx.paths.expand(path).exists())
+                {
+                    missing_apps.insert(cask.token.clone(), missing);
+                }
+            }
+        }
+
         let graph = Arc::new(graph);
         for id in &formula_ids {
             if ctx.cancelled() {
@@ -531,7 +725,18 @@ impl Scanner for BrewScanner {
             done += 1;
             ctx.progress(format!("brew formula {id}"), done, Some(total))
                 .await;
-            let mut f = formula_finding(&graph, id, prefix.as_deref());
+            let commands = usage
+                .formula_commands
+                .get(id)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let mut f = formula_finding(
+                &graph,
+                id,
+                prefix.as_deref(),
+                commands,
+                usage.history.as_ref(),
+            );
             if let Some(size) = graph.get(id).and_then(|n| n.size_bytes) {
                 f = f.size(size);
                 if let Some(obj) = f.meta.as_object_mut() {
@@ -547,7 +752,21 @@ impl Scanner for BrewScanner {
             done += 1;
             ctx.progress(format!("brew cask {id}"), done, Some(total))
                 .await;
-            ctx.emit(cask_finding(&graph, &info, id)).await;
+            let commands = usage
+                .cask_commands
+                .get(id)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let token = id.strip_prefix("cask:").unwrap_or(id);
+            ctx.emit(cask_finding(
+                &graph,
+                &info,
+                id,
+                commands,
+                usage.history.as_ref(),
+                missing_apps.get(token),
+            ))
+            .await;
         }
 
         // Autoremove summary row.
@@ -642,7 +861,18 @@ impl Scanner for BrewScanner {
                 }
                 for id in sizes.keys() {
                     let measured = sizes[id];
-                    let mut finding = formula_finding(&sized, id, prefix.as_deref());
+                    let commands = usage
+                        .formula_commands
+                        .get(id)
+                        .map(Vec::as_slice)
+                        .unwrap_or(&[]);
+                    let mut finding = formula_finding(
+                        &sized,
+                        id,
+                        prefix.as_deref(),
+                        commands,
+                        usage.history.as_ref(),
+                    );
                     if measured.complete {
                         finding = finding.size(measured.bytes);
                     }
@@ -1006,5 +1236,99 @@ mod tests {
             v,
             vec![("wget".into(), "1.21.4".into()), ("rg".into(), "14".into())]
         );
+    }
+
+    #[test]
+    fn missing_app_paths_only_flags_a_fully_absent_artifact() {
+        let paths = vec!["/Applications/Foo.app".to_string()];
+        assert_eq!(missing_app_paths(&[], |_| false), None);
+        assert_eq!(
+            missing_app_paths(&paths, |_| true),
+            None,
+            "present app is not missing"
+        );
+        assert_eq!(missing_app_paths(&paths, |_| false), Some(paths.clone()));
+        let two = vec![
+            "/Applications/Foo.app".to_string(),
+            "/Applications/Bar.app".to_string(),
+        ];
+        assert_eq!(
+            missing_app_paths(&two, |p| p == "/Applications/Foo.app"),
+            None,
+            "one surviving app artifact means the cask is still installed"
+        );
+    }
+
+    #[tokio::test]
+    async fn cask_with_missing_app_artifact_is_flagged_without_claiming_removal() {
+        let info: InfoRoot = serde_json::from_str(INFO_JSON).unwrap();
+        let graph = BrewGraph::from_info(&info, None);
+        let missing = vec!["/Applications/Slack.app".to_string()];
+        let f = cask_finding(&graph, &info, "cask:slack", &[], None, Some(&missing));
+        assert_eq!(f.meta["artifact_missing"], true);
+        assert_eq!(
+            f.meta["missing_app_paths"],
+            json!(["/Applications/Slack.app"])
+        );
+        assert_eq!(f.severity, Severity::Attention);
+        assert!(f.detail.contains("app bundle missing"));
+        // Existing uninstall remedy is still there (factual evidence, not a
+        // new automatic removal claim).
+        assert!(f
+            .remedies
+            .iter()
+            .any(|r| r.command.rendered() == "brew uninstall --cask slack"));
+    }
+
+    #[tokio::test]
+    async fn commands_are_recorded_and_shell_history_is_opt_in_supporting_evidence() {
+        let home = tempfile::tempdir().unwrap();
+        let prefix = home.path().join("brew");
+        let keg = prefix.join("Cellar/ripgrep/14.1.0");
+        std::fs::create_dir_all(keg.join("bin")).unwrap();
+        std::fs::write(keg.join("bin/rg"), b"#!/bin/sh\n").unwrap();
+        std::fs::write(keg.join("bin/README"), b"x").unwrap();
+        let fish_dir = home.path().join(".local/share/fish");
+        std::fs::create_dir_all(&fish_dir).unwrap();
+        std::fs::write(
+            fish_dir.join("fish_history"),
+            "- cmd: rg foo\n  when: 1700000000\n- cmd: /opt/homebrew/bin/code --version\n  when: 1700000100\n- cmd: ls\n  when: 1700000200\n",
+        )
+        .unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(256);
+        let mut config = crate::config::Config::default();
+        config.tools.homebrew_prefix = Some(prefix.display().to_string());
+        config.tools.shell_history_evidence = true;
+        let ctx = ScanCtx {
+            tx,
+            token: tokio_util::sync::CancellationToken::new(),
+            gen: 1,
+            config: Arc::new(config),
+            paths: Arc::new(crate::config::Paths::from_home(home.path())),
+            runner: Arc::new(mock_full()),
+            current: ScannerId::Brew,
+            repo_tx: None,
+            repo_rx: None,
+            fs_discovery_only: false,
+        };
+        BrewScanner.scan(ctx).await.unwrap();
+        let mut findings = vec![];
+        while let Ok(ev) = rx.try_recv() {
+            if let ScanEvent::Finding { finding, .. } = ev {
+                findings.push(*finding);
+            }
+        }
+        let rg = by_title(&findings, "ripgrep");
+        assert_eq!(rg.meta["commands"], json!(["README", "rg"]));
+        assert_eq!(rg.meta["history"]["rg"]["count"], 1);
+        assert_eq!(rg.meta["history"]["rg"]["last_used"], 1700000000);
+        let vscode = by_title(&findings, "visual-studio-code");
+        assert_eq!(vscode.meta["commands"], json!(["code"]));
+        assert_eq!(vscode.meta["history"]["code"]["count"], 1);
+        // Disabled by default: history is null, commands still recorded.
+        let default_findings = run_scan(Arc::new(mock_full())).await;
+        let wget = by_title(&default_findings, "wget");
+        assert!(wget.meta["history"].is_null());
+        assert!(wget.meta["commands"].is_array());
     }
 }

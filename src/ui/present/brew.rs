@@ -12,6 +12,9 @@ fn version(f: &Finding, _: &CellCtx) -> CellText {
 }
 
 fn status(f: &Finding, _: &CellCtx) -> CellText {
+    if meta_bool(f, "artifact_missing").unwrap_or(false) {
+        return colored("app missing", theme::severity_color(Severity::Attention));
+    }
     if meta_bool(f, "outdated").unwrap_or(false) {
         let latest = meta_str(f, "current_version").unwrap_or("");
         return colored(
@@ -192,6 +195,47 @@ fn detail(f: &Finding, m: &mut MetaView<'_>, _ctx: &DetailCtx) -> Vec<Field> {
     out.extend(kv_list(m, "graph_caveats", "Graph caveats"));
     out.extend(kv_list(m, "binaries", "Binaries"));
     out.extend(kv_list(m, "app_paths", "Installs"));
+    if meta_bool(f, "artifact_missing").unwrap_or(false) {
+        out.push(kv_styled(
+            "App artifact",
+            "missing — no installed app at the recorded path",
+            Color::Yellow,
+        ));
+    }
+    m.skip("artifact_missing");
+    out.extend(kv_list(m, "missing_app_paths", "Missing app paths"));
+    out.extend(kv_list(m, "commands", "Commands"));
+    if let Some(h) = f.meta.get("history") {
+        if h.is_object() {
+            let parts: Vec<String> = h
+                .as_object()
+                .map(|o| {
+                    o.iter()
+                        .map(|(k, v)| {
+                            format!(
+                                "{k}: {}×",
+                                v.get("count").and_then(|c| c.as_u64()).unwrap_or(0)
+                            )
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            out.push(kv(
+                "Shell history",
+                if parts.is_empty() {
+                    "no invocations recorded".to_string()
+                } else {
+                    parts.join(", ")
+                },
+            ));
+        } else {
+            out.push(kv(
+                "Shell history",
+                "disabled ([tools] shell_history_evidence)".to_string(),
+            ));
+        }
+    }
+    m.skip("history");
     out.extend(kv_list(m, "tool_peers", "Same command as tools"));
     m.skip("group");
     m.skip("completeness");

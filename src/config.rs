@@ -325,8 +325,9 @@ pub struct Config {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ToolsConfig {
-    /// Opt in to aggregated shell-history evidence (counts and last-used
-    /// dates per command only — raw history lines are never stored or shown).
+    /// Opt in to aggregated shell-history evidence for Tools and Brew
+    /// (counts and last-used dates per command only — raw history lines are
+    /// never stored or shown).
     pub shell_history_evidence: bool,
     /// Repository roots to correlate against. Empty ⇒ `scan.roots` ⇒ `[home]`
     /// (the project indexer never defaults to the whole disk).

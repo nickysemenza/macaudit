@@ -211,14 +211,24 @@ pub struct CaskInfo {
 }
 
 impl CaskInfo {
-    /// `/Applications/<name>` for every `app` artifact.
+    /// The installed path of every `app` artifact: the artifact's `target`
+    /// when Homebrew records one (e.g. `/Applications/Foo.app` or
+    /// `~/Applications/Foo.app`), else the default `/Applications/<name>`.
     pub fn app_paths(&self) -> Vec<String> {
         let mut out = Vec::new();
         for art in &self.artifacts {
             if let Some(apps) = art.get("app").and_then(|a| a.as_array()) {
+                let target = art
+                    .get("target")
+                    .and_then(|t| t.as_str())
+                    .filter(|t| t.starts_with('/') || t.starts_with("~/"));
                 for a in apps {
                     if let Some(name) = a.as_str() {
-                        out.push(format!("/Applications/{name}"));
+                        out.push(
+                            target
+                                .map(str::to_string)
+                                .unwrap_or_else(|| format!("/Applications/{name}")),
+                        );
                     }
                 }
             }
@@ -1508,5 +1518,27 @@ mod tests {
         let pv = g.removal_preview(&["nope".to_string()].into_iter().collect());
         assert_eq!(pv.unknown, vec!["nope".to_string()]);
         assert!(pv.removable.is_empty());
+    }
+
+    #[test]
+    fn app_paths_honor_artifact_target_and_fall_back_to_applications() {
+        let cask = CaskInfo {
+            token: "demo".into(),
+            artifacts: vec![
+                serde_json::json!({
+                    "app": ["Demo.app"],
+                    "target": "/Users/dev/Applications/Demo.app"
+                }),
+                serde_json::json!({ "app": ["Helper.app"] }),
+            ],
+            ..Default::default()
+        };
+        assert_eq!(
+            cask.app_paths(),
+            vec![
+                "/Users/dev/Applications/Demo.app".to_string(),
+                "/Applications/Helper.app".to_string(),
+            ]
+        );
     }
 }
