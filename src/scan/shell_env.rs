@@ -333,7 +333,7 @@ pub(crate) fn fish_quote(s: &str) -> String {
 /// universal variable.
 pub(crate) fn fish_remove_user_path_cmd(entry: &str) -> String {
     format!(
-        "begin; set -l p {}; set -l g; set -l had_g 0; if set -qg fish_user_paths; set had_g 1; set g $fish_user_paths; set -e -g fish_user_paths; end; if set -qU fish_user_paths; while set -l i (contains -i -- $p $fish_user_paths); set -e -U fish_user_paths[$i]; end; end; if test $had_g -eq 1; while set -l i (contains -i -- $p $g); set -e g[$i]; end; if set -q g[1]; set -g fish_user_paths $g; end; end; end",
+"begin; if set -ql fish_user_paths; or set -qf fish_user_paths; echo 'A local fish_user_paths hides the saved one. Run this in a new terminal.' >&2; else; set -l p {}; set -l g; set -l scope; if set -qg fish_user_paths; set scope -g; set -qgx fish_user_paths; and set -a scope -x; set g $fish_user_paths; set -e -g fish_user_paths; end; if set -qU fish_user_paths; while set -l i (contains -i -- $p $fish_user_paths); set -e -U fish_user_paths[$i]; end; end; if set -q scope[1]; while set -l i (contains -i -- $p $g); set -e g[$i]; end; if set -q g[1]; set $scope fish_user_paths $g; end; end; end; end",
         fish_quote(entry)
     )
 }
@@ -961,6 +961,7 @@ SETUVAR --export fish_user_paths:/opt/homebrew/opt/rustup/bin\\x1e/Users/dev/\\x
             let xdg_data = tmp.path().join("xdg_data");
             let cmd = fish_remove_user_path_cmd(target);
             let inspect = r#"
+set -e -l fish_user_paths
 if set -qg fish_user_paths
     printf 'G:%s\n' (string join '|' -- $fish_user_paths)
     set -e -g fish_user_paths
@@ -1008,6 +1009,20 @@ end
             run_case("set -U fish_user_paths /a /bad /b /bad /c", "/bad"),
             ("UNSET".into(), "/a|/b|/c".into())
         );
+        // A local variable hides both: change nothing, and do not hang.
+        assert_eq!(
+            run_case(
+                "set -U fish_user_paths /keep /bad; set -l fish_user_paths /bad /local",
+                "/bad"
+            ),
+            ("UNSET".into(), "/keep|/bad".into())
+        );
+        // An exported global stays exported.
+        let exported = format!(
+            "set -gx fish_user_paths /g1 /bad; {}; set -qgx fish_user_paths; or set -g fish_user_paths LOST",
+            fish_remove_user_path_cmd("/bad")
+        );
+        assert_eq!(run_case(&exported, "/none").0, "/g1");
         // 2. Only global
         assert_eq!(
             run_case("set -g fish_user_paths /g1 /bad /g2", "/bad"),

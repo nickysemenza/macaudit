@@ -20,11 +20,13 @@ use rayon::prelude::*;
 
 use crate::config::{Paths, ToolsConfig};
 use crate::inventory::{DirectoryRef, PARTIAL_EXCLUDED};
+use crate::scan::global_tools::util;
 use crate::scan::shell_probe::ShellProbes;
 use crate::scan::walk::listing::MaterializationGuard;
 use crate::scan::walk::DirTree;
 
 use super::discover::ManagerEnv;
+use super::pins::is_pin_file;
 use super::policy::shim_manager_for_hit;
 
 /// Directory names virtual environments usually have. The disk walk may keep
@@ -58,7 +60,7 @@ pub(crate) struct HomeWalkCoverage {
 /// folders do not block (they are named in `coverage_note`), while any other
 /// unreadable/excluded folder under Home blocks removal.
 pub(crate) fn assess_home_walk_coverage(trees: &[Arc<DirTree>], home: &Path) -> HomeWalkCoverage {
-    let real_home = std::fs::canonicalize(home).ok();
+    let real_home = util::real_path(home).ok();
     let found = trees.iter().find_map(|tree| {
         [Some(home), real_home.as_deref()]
             .into_iter()
@@ -382,7 +384,7 @@ impl References {
                         if !meta.file_type().is_symlink() {
                             continue;
                         }
-                        match std::fs::canonicalize(&p) {
+                        match util::real_path(&p) {
                             Ok(real) => links.push((p, real)),
                             Err(e) if e.kind() == ErrorKind::NotFound => {}
                             Err(e) => {
@@ -517,11 +519,11 @@ impl References {
         config: &ToolsConfig,
         env: &ManagerEnv,
     ) -> Option<String> {
-        let real = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+        let real = util::real_path(root).unwrap_or_else(|_| root.to_path_buf());
 
         for probe in &probes.probes {
             let entry = probe.path.iter().flatten().find(|e| {
-                e.starts_with(root) || std::fs::canonicalize(e).is_ok_and(|e| e.starts_with(&real))
+                e.starts_with(root) || util::real_path(e).is_ok_and(|e| e.starts_with(&real))
             });
             if let Some(entry) = entry {
                 return Some(format!("{} has {} in PATH", probe.label(), entry.display()));
@@ -561,7 +563,7 @@ impl References {
             for a in aliases {
                 let alias_path = parent.join(a);
                 names.insert(alias_path.to_string_lossy().into_owned());
-                if let Ok(real_parent) = std::fs::canonicalize(parent) {
+                if let Ok(real_parent) = util::real_path(parent) {
                     names.insert(real_parent.join(a).to_string_lossy().into_owned());
                 }
             }
@@ -616,8 +618,11 @@ impl References {
 /// non-ASCII strings) and extract string values from `Program`,
 /// `ProgramArguments`, `EnvironmentVariables`, and `WorkingDirectory`.
 pub(crate) fn parse_launchd_plist(path: &Path) -> Result<Vec<String>, String> {
-    let val = plist::Value::from_file(path)
-        .map_err(|e| format!("could not read launchd plist {} ({e})", path.display()))?;
+    let unreadable = |e: &dyn std::fmt::Display| {
+        format!("could not read launchd plist {} ({e})", path.display())
+    };
+    let bytes = util::read_regular(path).map_err(|e| unreadable(&e))?;
+    let val = plist::Value::from_reader(std::io::Cursor::new(bytes)).map_err(|e| unreadable(&e))?;
     let Some(dict) = val.as_dictionary() else {
         return Err(format!(
             "launchd plist {} is not a dictionary",
@@ -654,6 +659,15 @@ pub(crate) fn parse_launchd_plist(path: &Path) -> Result<Vec<String>, String> {
             }
         }
     }
+    // The same file may be spelled another way: other case, `..`, or a link.
+    let resolved: Vec<String> = out
+        .iter()
+        .flat_map(|s| s.split(':'))
+        .filter(|s| s.starts_with('/'))
+        .filter_map(|s| util::real_path(Path::new(s)).ok())
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect();
+    out.extend(resolved);
     Ok(out)
 }
 
@@ -680,11 +694,11 @@ fn read_dir_checked(dir: &Path) -> Result<Option<Vec<PathBuf>>, String> {
 
 /// The shim-based manager that owns `root`.
 fn managing(root: &Path, paths: &Paths, env: &ManagerEnv) -> Option<&'static str> {
-    let real_root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let real_root = util::real_path(root).unwrap_or_else(|_| root.to_path_buf());
     let mise_data = env.mise_data_dir(paths);
     let mise_installs = env.mise_installs_dir(paths);
     for cand in [&mise_data, &mise_installs] {
-        let real_cand = std::fs::canonicalize(cand).unwrap_or_else(|_| cand.to_path_buf());
+        let real_cand = util::real_path(cand).unwrap_or_else(|_| cand.to_path_buf());
         if root.starts_with(cand) || real_root.starts_with(&real_cand) {
             return Some("mise");
         }
@@ -699,7 +713,7 @@ fn managing(root: &Path, paths: &Paths, env: &ManagerEnv) -> Option<&'static str
     .into_iter()
     .find(|(_, dir)| {
         let p = paths.home.join(dir);
-        let rp = std::fs::canonicalize(&p).unwrap_or_else(|_| p.clone());
+        let rp = util::real_path(&p).unwrap_or_else(|_| p.clone());
         root.starts_with(&p) || real_root.starts_with(&rp)
     })
     .map(|(manager, _)| manager)
@@ -711,7 +725,8 @@ fn mentions(text: &str, path: &str) -> bool {
     if path.is_empty() {
         return false;
     }
-    text.match_indices(path).any(|(at, _)| {
+    let (text, path) = (text.to_ascii_lowercase(), path.to_ascii_lowercase());
+    text.match_indices(path.as_str()).any(|(at, _)| {
         !text[at + path.len()..]
             .chars()
             .next()
@@ -725,7 +740,7 @@ fn mentions(text: &str, path: &str) -> bool {
 /// cannot be canonicalized due to permissions.
 fn base_python_checked(dir: &Path) -> Result<Option<PathBuf>, String> {
     let cfg = dir.join("pyvenv.cfg");
-    let text = match std::fs::read_to_string(&cfg) {
+    let text = match util::read_regular_text(&cfg) {
         Ok(t) => t,
         Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
             return Ok(None)
@@ -741,7 +756,7 @@ fn base_python_checked(dir: &Path) -> Result<Option<PathBuf>, String> {
     if home.is_empty() {
         return Err(format!("{} has an empty `home` entry", cfg.display()));
     }
-    match std::fs::canonicalize(home) {
+    match util::real_path(Path::new(home)) {
         Ok(real) => Ok(Some(real)),
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
         Err(e) => Err(format!(
@@ -758,7 +773,7 @@ pub(crate) fn venv_candidates(
     trees: &[std::sync::Arc<DirTree>],
     home: &Path,
 ) -> Option<Vec<PathBuf>> {
-    let real_home = std::fs::canonicalize(home).ok();
+    let real_home = util::real_path(home).ok();
     let (start, node) = trees
         .iter()
         .filter(|t| !t.was_cut_short())
@@ -790,23 +805,36 @@ pub(crate) fn venv_candidates(
     Some(out)
 }
 
-/// Project-scoped virtual environment directories inside recorded
-/// `checked_projects`, used during cleanup preflight without a full Home walk.
+/// Virtual environments, under any name, up to two folders inside the recorded
+/// `projects`. Cleanup uses this instead of another walk of Home.
 pub(crate) fn project_venv_candidates(projects: &[PathBuf]) -> Vec<PathBuf> {
-    let mut out = Vec::new();
-    for proj in projects {
-        for name in VENV_NAMES {
-            let cand = proj.join(name);
-            if cand.is_dir() {
-                out.push(cand);
+    let mut out = BTreeSet::new();
+    let mut stack: Vec<(PathBuf, usize)> = projects.iter().map(|p| (p.clone(), 0)).collect();
+    while let Some((dir, depth)) = stack.pop() {
+        // Kept when the marker cannot be ruled out, so reading it reports why.
+        if !matches!(dir.join("pyvenv.cfg").try_exists(), Ok(false)) {
+            out.insert(dir);
+            continue;
+        }
+        if depth == 2 {
+            continue;
+        }
+        for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+            let skip = [".git", "node_modules", "target"];
+            if entry.file_type().is_ok_and(|t| t.is_dir())
+                && !skip.iter().any(|s| entry.file_name() == *s)
+            {
+                stack.push((entry.path(), depth + 1));
             }
         }
     }
-    out
+    out.into_iter().collect()
 }
 
 pub(crate) struct HomeScanExtra {
     pub links: Vec<(PathBuf, PathBuf)>,
+    /// Folders holding a version-pin file, wherever they are in Home.
+    pub pin_dirs: Vec<PathBuf>,
     pub venvs: Vec<PathBuf>,
     pub coverage: HomeWalkCoverage,
     pub incomplete: Vec<(Option<String>, String)>,
@@ -828,7 +856,7 @@ pub(crate) fn scan_home_links_and_venvs(
 ) -> HomeScanExtra {
     let real_targets: Vec<PathBuf> = target_roots
         .iter()
-        .map(|r| std::fs::canonicalize(r).unwrap_or_else(|_| r.clone()))
+        .map(|r| util::real_path(r).unwrap_or_else(|_| r.clone()))
         .collect();
 
     if has_bus || !trees.is_empty() {
@@ -837,13 +865,14 @@ pub(crate) fn scan_home_links_and_venvs(
         if !coverage.covered {
             return HomeScanExtra {
                 links: Vec::new(),
+                pin_dirs: Vec::new(),
                 venvs,
                 coverage,
                 incomplete: Vec::new(),
             };
         }
         let dirs = collect_tree_dirs_for_links(trees, home);
-        let (links, timed_out) =
+        let (links, mut pin_dirs, timed_out) =
             scan_dirs_for_links(&dirs, &real_targets, HOME_LINK_BUDGET, cancelled);
         let mut incomplete = Vec::new();
         if timed_out {
@@ -852,8 +881,10 @@ pub(crate) fn scan_home_links_and_venvs(
                 "could not check every folder in Home for links".into(),
             ));
         }
+        pin_dirs.retain(|dir| !in_package_store(dir, home));
         return HomeScanExtra {
             links,
+            pin_dirs,
             venvs,
             coverage,
             incomplete,
@@ -865,11 +896,12 @@ pub(crate) fn scan_home_links_and_venvs(
     // unreadable directories with the exact same coverage policy.
     let DirectWalkResult {
         links,
+        pin_dirs,
         venvs,
         unreadable,
         timed_out,
     } = direct_walk_home_links_and_venvs(home, &real_targets, HOME_LINK_BUDGET, cancelled);
-    let real_home = std::fs::canonicalize(home).ok();
+    let real_home = util::real_path(home).ok();
     let coverage =
         classify_unchecked_folders(home, real_home.as_deref(), &unreadable, &BTreeSet::new());
     let mut incomplete = Vec::new();
@@ -881,10 +913,37 @@ pub(crate) fn scan_home_links_and_venvs(
     }
     HomeScanExtra {
         links,
+        pin_dirs,
         venvs,
         coverage,
         incomplete,
     }
+}
+
+/// Downloaded packages and the managers' own files carry version files that no
+/// project of the user's depends on.
+fn in_package_store(dir: &Path, home: &Path) -> bool {
+    [
+        ".asdf",
+        ".bun/install",
+        ".cache",
+        ".cargo",
+        ".fnm",
+        ".gradle",
+        ".local/share/fnm",
+        ".local/share/mise",
+        ".local/share/pnpm",
+        ".local/share/uv",
+        ".mise",
+        ".npm",
+        ".nvm",
+        ".pyenv",
+        ".rustup",
+        ".volta",
+        "go/pkg",
+    ]
+    .iter()
+    .any(|store| dir.starts_with(home.join(store)))
 }
 
 /// Collect directories from the Home `DirTree` that have at least one direct
@@ -892,7 +951,7 @@ pub(crate) fn scan_home_links_and_venvs(
 /// Skips `~/Library`, `~/.Trash`, `.git`, and directories with zero direct
 /// files so the pass stays well under ~2 seconds on real Macs.
 fn collect_tree_dirs_for_links(trees: &[Arc<DirTree>], home: &Path) -> Vec<PathBuf> {
-    let real_home = std::fs::canonicalize(home).ok();
+    let real_home = util::real_path(home).ok();
     let Some((start, node)) = trees
         .iter()
         .filter(|t| !t.was_cut_short())
@@ -943,36 +1002,18 @@ fn scan_dirs_for_links(
     real_targets: &[PathBuf],
     budget: Duration,
     cancelled: &(dyn Fn() -> bool + Sync),
-) -> (Vec<(PathBuf, PathBuf)>, bool) {
+) -> (Vec<(PathBuf, PathBuf)>, Vec<PathBuf>, bool) {
     if dirs.is_empty() || real_targets.is_empty() {
-        return (Vec::new(), false);
+        return (Vec::new(), Vec::new(), false);
     }
     let started = Instant::now();
     let deadline = started + budget;
     // Set when any folder went unchecked: out of time, or not openable.
     let timed_out = AtomicBool::new(false);
     let matches: Mutex<Vec<(PathBuf, PathBuf)>> = Mutex::new(Vec::new());
+    let pin_dirs: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
     let symlinks_seen = std::sync::atomic::AtomicUsize::new(0);
     let canonicalize_calls = std::sync::atomic::AtomicUsize::new(0);
-
-    // Precompute lowercase target directory components for fast `readlinkat`
-    // filtering before paying for `canonicalize`.
-    let target_hints: Vec<Vec<u8>> = [
-        b".nvm".as_slice(),
-        b".fnm",
-        b"fnm",
-        b".volta",
-        b".mise",
-        b"mise",
-        b".asdf",
-        b".pyenv",
-        b"uv",
-        b".rustup",
-        b".bun",
-    ]
-    .into_iter()
-    .map(|s| s.to_vec())
-    .collect();
 
     dirs.par_chunks(128).for_each(|chunk| {
         if timed_out.load(Ordering::Relaxed) || cancelled() {
@@ -987,6 +1028,7 @@ fn scan_dirs_for_links(
             return;
         };
         let mut local = Vec::new();
+        let mut local_pins = Vec::new();
         let mut local_links = 0usize;
         let mut local_canon = 0usize;
         for dir in chunk {
@@ -997,8 +1039,8 @@ fn scan_dirs_for_links(
             let checked = scan_one_dir_links(
                 dir,
                 real_targets,
-                &target_hints,
                 &mut local,
+                &mut local_pins,
                 &mut local_links,
                 &mut local_canon,
             );
@@ -1011,6 +1053,7 @@ fn scan_dirs_for_links(
         if !local.is_empty() {
             matches.lock().unwrap().extend(local);
         }
+        pin_dirs.lock().unwrap().extend(local_pins);
     });
 
     let mut out = matches.into_inner().unwrap();
@@ -1025,7 +1068,9 @@ fn scan_dirs_for_links(
         elapsed_ms = started.elapsed().as_millis() as u64,
         "runtimes link pass detail"
     );
-    (out, timed_out.load(Ordering::Relaxed))
+    let mut pin_dirs = pin_dirs.into_inner().unwrap();
+    pin_dirs.sort();
+    (out, pin_dirs, timed_out.load(Ordering::Relaxed))
 }
 
 /// Fast single-directory `readdir` pass checking only `d_type == DT_LNK` (and
@@ -1033,8 +1078,8 @@ fn scan_dirs_for_links(
 fn scan_one_dir_links(
     dir: &Path,
     real_targets: &[PathBuf],
-    target_hints: &[Vec<u8>],
     out: &mut Vec<(PathBuf, PathBuf)>,
+    pin_dirs: &mut Vec<PathBuf>,
     symlinks_seen: &mut usize,
     canonicalize_calls: &mut usize,
 ) -> bool {
@@ -1055,20 +1100,20 @@ fn scan_one_dir_links(
         }
     }
     let _guard = DirGuard(dp);
-    let dir_fd = unsafe { libc::dirfd(dp) };
-    let mut link_buf = [0u8; 4096];
 
     loop {
         let entry = unsafe { libc::readdir(dp) };
         if entry.is_null() {
             break;
         }
+        let name_bytes = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()).to_bytes() };
+        if is_pin_file(name_bytes) && pin_dirs.last().map(PathBuf::as_path) != Some(dir) {
+            pin_dirs.push(dir.to_path_buf());
+        }
         let d_type = unsafe { (*entry).d_type };
         if d_type != libc::DT_LNK && d_type != libc::DT_UNKNOWN {
             continue;
         }
-        let name_ptr = unsafe { (*entry).d_name.as_ptr() };
-        let name_bytes = unsafe { CStr::from_ptr(name_ptr).to_bytes() };
         if name_bytes == b"." || name_bytes == b".." {
             continue;
         }
@@ -1083,57 +1128,9 @@ fn scan_one_dir_links(
         }
         *symlinks_seen += 1;
 
-        // Cheap 1-syscall `readlinkat` using the already-open directory fd.
-        let n = unsafe {
-            libc::readlinkat(
-                dir_fd,
-                name_ptr,
-                link_buf.as_mut_ptr().cast::<libc::c_char>(),
-                link_buf.len(),
-            )
-        };
-        if n <= 0 {
-            continue;
-        }
-        let raw_target = &link_buf[..n as usize];
-
-        // Skip obvious self-contained links that cannot resolve into any
-        // runtime root (e.g. a system absolute path like `/System/...` or
-        // `/Applications/...` with no manager path component).
-        if raw_target.starts_with(b"/System/")
-            || raw_target.starts_with(b"/usr/")
-            || raw_target.starts_with(b"/bin/")
-            || raw_target.starts_with(b"/sbin/")
-            || raw_target.starts_with(b"/Applications/")
-        {
-            continue;
-        }
-
-        // If the target mentions a runtime manager path component or is a
-        // relative link / user path that could chain to one, canonicalize it.
-        let might_match = !raw_target.starts_with(b"/")
-            || target_hints
-                .iter()
-                .any(|h| raw_target.windows(h.len()).any(|w| w == h.as_slice()))
-            || real_targets.iter().any(|t| {
-                let tb = t.as_os_str().as_bytes();
-                raw_target.starts_with(tb)
-            });
-        if !might_match {
-            // Even an absolute link to another user symlink (e.g. `~/bin/a -> ~/dev/b -> ~/.fnm/...`)
-            // is cheap to check unless it's clearly unrelated; check if it's inside real_targets' common prefix.
-            let target_path = Path::new(OsStr::from_bytes(raw_target));
-            let is_chain = std::fs::symlink_metadata(target_path)
-                .ok()
-                .is_some_and(|m| m.file_type().is_symlink());
-            if !is_chain {
-                continue;
-            }
-        }
-
         *canonicalize_calls += 1;
         let link_path = dir.join(OsString::from_vec(name_bytes.to_vec()));
-        if let Ok(real) = std::fs::canonicalize(&link_path) {
+        if let Ok(real) = util::real_path(&link_path) {
             if real_targets.iter().any(|t| real.starts_with(t)) {
                 out.push((link_path, real));
             }
@@ -1144,6 +1141,7 @@ fn scan_one_dir_links(
 
 struct DirectWalkResult {
     links: Vec<(PathBuf, PathBuf)>,
+    pin_dirs: Vec<PathBuf>,
     venvs: Vec<PathBuf>,
     unreadable: BTreeSet<PathBuf>,
     timed_out: bool,
@@ -1158,6 +1156,7 @@ fn direct_walk_home_links_and_venvs(
 ) -> DirectWalkResult {
     let deadline = Instant::now() + budget;
     let mut links = Vec::new();
+    let mut pin_dirs = Vec::new();
     let mut venvs = Vec::new();
     let mut unreadable = BTreeSet::new();
     let mut timed_out = false;
@@ -1166,6 +1165,7 @@ fn direct_walk_home_links_and_venvs(
         unreadable.insert(home.to_path_buf());
         return DirectWalkResult {
             links,
+            pin_dirs,
             venvs,
             unreadable,
             timed_out: false,
@@ -1198,6 +1198,9 @@ fn direct_walk_home_links_and_venvs(
             if name_bytes == b"." || name_bytes == b".." {
                 continue;
             }
+            if is_pin_file(name_bytes) && pin_dirs.last() != Some(&dir) {
+                pin_dirs.push(dir.clone());
+            }
             let name_os = OsString::from_vec(name_bytes.to_vec());
             let name_str = name_os.to_string_lossy();
             let child_path = dir.join(&name_os);
@@ -1224,7 +1227,7 @@ fn direct_walk_home_links_and_venvs(
 
             if is_lnk {
                 if !real_targets.is_empty() {
-                    if let Ok(real) = std::fs::canonicalize(&child_path) {
+                    if let Ok(real) = util::real_path(&child_path) {
                         if real_targets.iter().any(|t| real.starts_with(t)) {
                             links.push((child_path, real));
                         }
@@ -1266,6 +1269,7 @@ fn direct_walk_home_links_and_venvs(
     venvs.dedup();
     DirectWalkResult {
         links,
+        pin_dirs,
         venvs,
         unreadable,
         timed_out,
@@ -1509,7 +1513,7 @@ mod tests {
         std::fs::create_dir(&locked).unwrap();
         let targets = [tmp.path().join("runtime")];
         let search = |dir: &Path| {
-            scan_dirs_for_links(&[dir.to_path_buf()], &targets, HOME_LINK_BUDGET, &|| false).1
+            scan_dirs_for_links(&[dir.to_path_buf()], &targets, HOME_LINK_BUDGET, &|| false).2
         };
         assert!(!search(&locked));
         assert!(!search(&tmp.path().join("gone")));
@@ -1517,5 +1521,37 @@ mod tests {
         let incomplete = search(&locked);
         std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
         assert!(incomplete);
+    }
+
+    #[test]
+    fn links_are_followed_however_their_target_is_spelled() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().canonicalize().unwrap();
+        let root = home.join(".nvm/v20");
+        std::fs::create_dir_all(&root).unwrap();
+        let links = home.join("links");
+        std::fs::create_dir(&links).unwrap();
+        std::os::unix::fs::symlink("/usr/bin/true", links.join("unrelated")).unwrap();
+        let data = Path::new("/System/Volumes/Data").join(root.strip_prefix("/").unwrap());
+        let mut expected = 0;
+        for (name, target) in [("case", home.join(".NVM/v20")), ("data", data)] {
+            if target.exists() {
+                std::os::unix::fs::symlink(&target, links.join(name)).unwrap();
+                expected += 1;
+            }
+        }
+        let (found, _, incomplete) =
+            scan_dirs_for_links(&[links], &[root], HOME_LINK_BUDGET, &|| false);
+        assert_eq!(found.len(), expected, "{found:?}");
+        assert!(!incomplete);
+    }
+
+    #[test]
+    fn cleanup_finds_environments_under_any_name_in_a_known_project() {
+        let tmp = tempfile::tempdir().unwrap();
+        let env = tmp.path().join("tools/custom");
+        std::fs::create_dir_all(&env).unwrap();
+        std::fs::write(env.join("pyvenv.cfg"), "home = /x\n").unwrap();
+        assert_eq!(project_venv_candidates(&[tmp.path().into()]), [env]);
     }
 }

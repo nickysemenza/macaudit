@@ -23,6 +23,7 @@ use tokio_util::sync::CancellationToken;
 use crate::config::Paths;
 use crate::runner::CommandRunner;
 use crate::scan::global_tools::shellpath::{resolve_all, split_path};
+use crate::scan::global_tools::util::real_path;
 
 pub const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 /// The environment every probe starts with; a terminal or launchd job begins
@@ -112,14 +113,13 @@ impl ShellProbes {
     /// Shells whose winning `name` is, or resolves through symlinks into,
     /// `root` (a file or a directory).
     pub fn picking<'a>(&'a self, name: &str, root: &Path) -> Vec<&'a ShellProbe> {
-        let real_root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+        let real_root = real_path(root).unwrap_or_else(|_| root.to_path_buf());
         self.probes
             .iter()
             .filter(|probe| {
                 probe.resolve(name).is_some_and(|hit| {
                     hit.starts_with(root)
-                        || std::fs::canonicalize(&hit)
-                            .is_ok_and(|real| real.starts_with(&real_root))
+                        || real_path(&hit).is_ok_and(|real| real.starts_with(&real_root))
                 })
             })
             .collect()

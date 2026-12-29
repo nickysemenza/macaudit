@@ -391,7 +391,7 @@ fn index_python(idx: &mut ProjectIndex, project: &Path) {
     for entry in list_dir(project) {
         let name = file_name(&entry);
         if name.starts_with("requirements") && name.ends_with(".txt") {
-            if let Ok(text) = std::fs::read_to_string(&entry) {
+            if let Ok(text) = super::util::read_regular_text(&entry) {
                 for line in text.lines() {
                     let line = line.trim();
                     if line.is_empty() || line.starts_with('#') || line.starts_with('-') {
@@ -418,7 +418,7 @@ fn index_python(idx: &mut ProjectIndex, project: &Path) {
 }
 
 fn index_version_files(idx: &mut ProjectIndex, project: &Path) {
-    if let Ok(text) = std::fs::read_to_string(project.join(".tool-versions")) {
+    if let Ok(text) = super::util::read_regular_text(&project.join(".tool-versions")) {
         for line in text.lines() {
             let line = line.split('#').next().unwrap_or(line).trim();
             let mut it = line.split_whitespace();
@@ -456,7 +456,7 @@ fn index_version_files(idx: &mut ProjectIndex, project: &Path) {
         (".python-version", "python"),
         ("rust-toolchain", "rustc"),
     ] {
-        if let Ok(text) = std::fs::read_to_string(project.join(file)) {
+        if let Ok(text) = super::util::read_regular_text(&project.join(file)) {
             let v = text.trim().to_string();
             if !v.is_empty() && !v.starts_with('[') {
                 idx.push(ProjectRef {
@@ -486,7 +486,7 @@ fn index_version_files(idx: &mut ProjectIndex, project: &Path) {
             });
         }
     }
-    if let Ok(text) = std::fs::read_to_string(project.join("Brewfile")) {
+    if let Ok(text) = super::util::read_regular_text(&project.join("Brewfile")) {
         let re = Regex::new(r#"^\s*(brew|cask)\s+["']([^"']+)["']"#).unwrap();
         for line in text.lines() {
             if let Some(c) = re.captures(line) {
@@ -533,7 +533,7 @@ fn index_bootstrap_scripts(idx: &mut ProjectIndex, project: &Path) {
         if meta.len() > MAX_SCRIPT_BYTES {
             continue;
         }
-        let Ok(text) = std::fs::read_to_string(&f) else {
+        let Ok(text) = super::util::read_regular_text(&f) else {
             continue;
         };
         for c in re.captures_iter(&text) {
@@ -568,7 +568,7 @@ fn index_ci(idx: &mut ProjectIndex, project: &Path) {
         if meta.len() > MAX_SCRIPT_BYTES {
             continue;
         }
-        let Ok(text) = std::fs::read_to_string(&wf) else {
+        let Ok(text) = super::util::read_regular_text(&wf) else {
             continue;
         };
         let tokens: BTreeSet<String> = re

@@ -38,6 +38,18 @@ pub fn read_link_abs(link: &Path) -> Option<PathBuf> {
     Some(normalize(&abs))
 }
 
+/// `Ok` when the file `launcher` (a link or a shim) runs is really gone, and
+/// not on a drive or share that is merely away.
+pub fn verify_dangling(launcher: &Path) -> Result<(), String> {
+    use crate::scan::broken_links::verify_missing_locally;
+    let is_link = std::fs::symlink_metadata(launcher).is_ok_and(|m| m.file_type().is_symlink());
+    if is_link {
+        return verify_missing_locally(launcher);
+    }
+    let target = inspect(launcher).and_then(|l| l.target);
+    verify_missing_locally(&target.ok_or("cannot tell what the launcher runs")?)
+}
+
 /// Follow a symlink chain to its end. Returns `(first_target, final_path,
 /// final_exists)`; `first_target` is `None` for a non-symlink.
 pub fn follow_chain(path: &Path) -> (Option<PathBuf>, PathBuf, bool) {
@@ -295,5 +307,18 @@ fi
             .target
             .unwrap()
             .ends_with("node_modules/wrangler/bin/wrangler.js"));
+    }
+
+    #[test]
+    fn a_launcher_into_an_unmounted_drive_is_not_dangling() {
+        let tmp = tempfile::tempdir().unwrap();
+        let package = tmp.path().join("package");
+        let launcher = tmp.path().join("tool");
+        std::os::unix::fs::symlink("package/cli.js", &launcher).unwrap();
+        assert_eq!(verify_dangling(&launcher), Ok(()));
+        std::os::unix::fs::symlink("/Volumes/MacauditGone/tool", &package).unwrap();
+        assert!(verify_dangling(&launcher)
+            .unwrap_err()
+            .contains("not mounted"));
     }
 }

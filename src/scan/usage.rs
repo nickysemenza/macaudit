@@ -114,6 +114,10 @@ fn decode_lsof_path(raw: &[u8]) -> (Vec<PathBuf>, Vec<PathBuf>) {
                 }
                 None => return (Vec::new(), normalize_variants(variants)),
             }
+        } else if b == b'^' && matches!(raw.get(i + 1), Some(b'\\' | b'^')) {
+            // A real caret before another escape reads the same as a control
+            // character, so the two cannot be told apart: match by prefix.
+            return (Vec::new(), normalize_variants(variants));
         } else if b == b'^' && i + 1 < raw.len() && (b'@'..=b'_').contains(&raw[i + 1]) {
             if caret_branches >= MAX_CARET_AMBIGUITIES {
                 return (Vec::new(), normalize_variants(variants));
@@ -718,6 +722,20 @@ mod tests {
                 check_idle(tmp.path(), Duration::ZERO, &InUse::default(), &|| false).is_err(),
                 "{make}"
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_caret_before_an_escape_still_marks_the_folder_in_use() {
+        for name in ["a^\\n", "a^\\t", "a^\\x41", "a^\u{7}", "a^^b", "a^b"] {
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = tmp.path().join(name);
+            std::fs::create_dir(&dir).unwrap();
+            let _held = std::fs::File::create(dir.join("held")).unwrap();
+            let used = capture_in_use(&RealCommandRunner, &CancellationToken::new())
+                .await
+                .unwrap();
+            assert!(used.holder(&dir).is_some(), "{name:?}");
         }
     }
 }

@@ -15,6 +15,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::config::Paths;
 use crate::runner::CommandRunner;
+use crate::scan::global_tools::util;
 use crate::scan::sizing::{du_blocks_shared, SharedSize};
 use crate::scan::ScanCtx;
 
@@ -373,8 +374,10 @@ pub(crate) fn is_valid_version_name(manager: &str, dir_name: &str) -> bool {
                     return true;
                 }
                 if let Some(rest) = dir_name.strip_prefix(ch).and_then(|r| r.strip_prefix('-')) {
-                    if rest.len() >= 10 && is_iso_date(&rest[..10]) {
-                        let tail = &rest[10..];
+                    if let Some((_, tail)) = rest
+                        .split_at_checked(10)
+                        .filter(|(date, _)| is_iso_date(date))
+                    {
                         return tail.is_empty()
                             || (tail.starts_with('-') && is_version_chars(&tail[1..]));
                     }
@@ -444,27 +447,14 @@ pub(crate) fn is_valid_version_name(manager: &str, dir_name: &str) -> bool {
     }
 }
 
-/// True when `candidate` is an executable regular file or a symlink whose
-/// resolved target is an executable regular file strictly inside `real_root`.
+/// True when `candidate` is an executable file physically inside `real_root`,
+/// whichever part of its path is a link.
 fn is_executable_inside(candidate: &Path, real_root: &Path) -> bool {
-    let Ok(meta) = std::fs::symlink_metadata(candidate) else {
-        return false;
-    };
-    if meta.file_type().is_file() {
-        return (meta.permissions().mode() & 0o111) != 0;
-    }
-    if meta.file_type().is_symlink() {
-        let Ok(target) = std::fs::canonicalize(candidate) else {
-            return false;
-        };
-        if !target.starts_with(real_root) {
-            return false;
-        }
-        return std::fs::metadata(&target)
-            .ok()
-            .is_some_and(|m| m.is_file() && (m.permissions().mode() & 0o111) != 0);
-    }
-    false
+    std::fs::canonicalize(candidate).is_ok_and(|real| {
+        real.starts_with(real_root)
+            && std::fs::metadata(&real)
+                .is_ok_and(|m| m.is_file() && (m.permissions().mode() & 0o111) != 0)
+    })
 }
 
 /// Verify that `root` contains the expected executable for `(manager, runtime,
@@ -804,6 +794,22 @@ pub(crate) fn is_standalone_launcher(path: &Path, owner_home: &Path) -> bool {
     false
 }
 
+/// The existing directories in `dirs`, each physical one once.
+fn distinct_dirs(dirs: &[PathBuf]) -> Vec<PathBuf> {
+    let mut seen = Vec::new();
+    let mut out = Vec::new();
+    for dir in dirs {
+        match std::fs::canonicalize(dir) {
+            Ok(real) if real.is_dir() && !seen.contains(&real) => {
+                seen.push(real);
+                out.push(dir.clone());
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
 /// Discover every runtime copy across all supported managers and sources.
 pub(crate) async fn discover_all(ctx: &ScanCtx, env: &ManagerEnv) -> Vec<RuntimeCopy> {
     let mut copies = Vec::new();
@@ -856,22 +862,14 @@ pub(crate) async fn discover_all(ctx: &ScanCtx, env: &ManagerEnv) -> Vec<Runtime
         );
     }
 
-    // mise: ~/.local/share/mise/installs/<runtime>/<v> (or legacy ~/.mise)
-    for cand in [
-        ctx.paths.expand("~/.local/share/mise"),
-        ctx.paths.expand("~/.mise"),
-    ] {
-        if cand.is_dir() {
-            collect_multi_runtime_manager(
-                "mise",
-                &cand.join("installs"),
-                home,
-                &ctx.paths,
-                env,
-                &mut copies,
-            );
-            break;
-        }
+    // mise: where it installs now, plus its default and legacy locations.
+    let mise_dirs = [
+        env.mise_installs_dir(&ctx.paths),
+        ctx.paths.expand("~/.local/share/mise/installs"),
+        ctx.paths.expand("~/.mise/installs"),
+    ];
+    for installs in distinct_dirs(&mise_dirs) {
+        collect_multi_runtime_manager("mise", &installs, home, &ctx.paths, env, &mut copies);
     }
 
     // asdf: ~/.asdf/installs/<plugin>/<v>
@@ -1201,7 +1199,7 @@ struct RustupSettings {
 
 fn read_rustup_settings(rustup_dir: &Path) -> RustupSettings {
     let path = rustup_dir.join("settings.toml");
-    let text = match std::fs::read_to_string(&path) {
+    let text = match util::read_regular_text(&path) {
         Ok(t) => t,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return RustupSettings::default(),
         Err(_) => {
@@ -1330,14 +1328,24 @@ pub(crate) async fn inspect_rustup_toolchain(
     runner: &dyn CommandRunner,
     token: &CancellationToken,
 ) -> RustupMeta {
-    let rustup_dir = paths.expand("~/.rustup");
-    let settings = read_rustup_settings(&rustup_dir);
+    let settings = read_rustup_settings(&env.rustup_home(paths));
     let list = query_rustup_list(runner, token).await;
     build_rustup_meta(name, &settings, list.as_ref(), env)
 }
 
 async fn collect_rustup(ctx: &ScanCtx, env: &ManagerEnv, out: &mut Vec<RuntimeCopy>) {
-    let rustup_dir = ctx.paths.expand("~/.rustup");
+    let homes = [env.rustup_home(&ctx.paths), ctx.paths.expand("~/.rustup")];
+    for rustup_dir in distinct_dirs(&homes) {
+        collect_rustup_home(ctx, env, &rustup_dir, out).await;
+    }
+}
+
+async fn collect_rustup_home(
+    ctx: &ScanCtx,
+    env: &ManagerEnv,
+    rustup_dir: &Path,
+    out: &mut Vec<RuntimeCopy>,
+) {
     let toolchains_dir = rustup_dir.join("toolchains");
     let versions = list_real_versions(&toolchains_dir);
     if versions.is_empty() {
@@ -1345,7 +1353,7 @@ async fn collect_rustup(ctx: &ScanCtx, env: &ManagerEnv, out: &mut Vec<RuntimeCo
     }
 
     let relocated_reason = check_root_ancestors_below_home(&ctx.paths.home, &toolchains_dir);
-    let settings = read_rustup_settings(&rustup_dir);
+    let settings = read_rustup_settings(rustup_dir);
     let list = query_rustup_list(ctx.runner.as_ref(), &ctx.token).await;
 
     for (path, aliases) in versions {

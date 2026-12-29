@@ -199,7 +199,7 @@ pub(crate) fn evaluate_shell_picks(
 /// exists but cannot be read or parsed.
 pub(crate) fn check_bun_global_packages(bun_home: &Path) -> Result<Vec<String>, String> {
     let pkg_json = bun_home.join("install/global/package.json");
-    let text = match std::fs::read_to_string(&pkg_json) {
+    let text = match crate::scan::global_tools::util::read_regular_text(&pkg_json) {
         Ok(t) => t,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(e) => {

@@ -288,17 +288,6 @@ impl Scanner for RuntimesScanner {
         }
 
         let in_use = in_use_res.map_err(|e| format!("{e:#}"));
-        let pins_started = std::time::Instant::now();
-        let project_pins = discover_project_pins(&ctx, &fs_trees, &env).await;
-        tracing::debug!(
-            elapsed_ms = pins_started.elapsed().as_millis() as u64,
-            checked_projects = project_pins.checked_projects.len(),
-            "runtimes project pins collected"
-        );
-        if ctx.cancelled() {
-            return Ok(());
-        }
-
         let bun_home = ctx.paths.expand(&ctx.config.tools.bun_home);
         let bun_globals = check_bun_global_packages(&bun_home);
         let probes_complete = probes.complete();
@@ -311,7 +300,7 @@ impl Scanner for RuntimesScanner {
         let has_bus = self.bus.is_some();
 
         let refs_started = std::time::Instant::now();
-        let (references, walk_coverage) = {
+        let (references, walk_coverage, pin_dirs) = {
             let (probes, paths, config) = (probes.clone(), ctx.paths.clone(), ctx.config.clone());
             let trees = fs_trees.clone();
             let token = ctx.token.clone();
@@ -338,7 +327,7 @@ impl Scanner for RuntimesScanner {
                     home_extra.links,
                     home_extra.incomplete,
                 );
-                (refs, home_extra.coverage)
+                (refs, home_extra.coverage, home_extra.pin_dirs)
             })
             .await?
         };
@@ -346,6 +335,17 @@ impl Scanner for RuntimesScanner {
             elapsed_ms = refs_started.elapsed().as_millis() as u64,
             "runtimes references collected"
         );
+
+        let pins_started = std::time::Instant::now();
+        let project_pins = discover_project_pins(&ctx, &fs_trees, pin_dirs, &env).await;
+        tracing::debug!(
+            elapsed_ms = pins_started.elapsed().as_millis() as u64,
+            checked_projects = project_pins.checked_projects.len(),
+            "runtimes project pins collected"
+        );
+        if ctx.cancelled() {
+            return Ok(());
+        }
 
         let mut by_runtime: BTreeMap<String, Vec<EvaluatedCopy>> = BTreeMap::new();
 

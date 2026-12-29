@@ -17,6 +17,7 @@ use std::time::{Duration, Instant};
 use crate::config::Paths;
 use crate::inventory::DirectoryRef;
 use crate::scan::global_tools::projects::{self, ProjectIndex, ProjectRef, SKIP_DIRS};
+use crate::scan::global_tools::util;
 use crate::scan::walk::DirTree;
 use crate::scan::ScanCtx;
 
@@ -72,6 +73,7 @@ impl MatchedPin {
 pub(crate) async fn discover_project_pins(
     ctx: &ScanCtx,
     fs_trees: &[Arc<DirTree>],
+    pin_dirs: Vec<PathBuf>,
     env: &ManagerEnv,
 ) -> RuntimePins {
     let roots: Vec<PathBuf> = if !ctx.config.tools.project_roots.is_empty() {
@@ -91,7 +93,7 @@ pub(crate) async fn discover_project_pins(
     let trees: Vec<Arc<DirTree>> = fs_trees.to_vec();
 
     tokio::task::spawn_blocking(move || {
-        let mut pins = build_pins(&roots, max_depth, budget, &trees);
+        let mut pins = build_pins(&roots, max_depth, budget, &trees, &pin_dirs);
         collect_manager_defaults(&paths, &env, &mut pins.extra, &mut pins.incomplete);
         pins.extra.sort();
         pins.extra.dedup();
@@ -174,6 +176,7 @@ fn build_pins(
     max_depth: usize,
     budget: Duration,
     fs_trees: &[Arc<DirTree>],
+    pin_dirs: &[PathBuf],
 ) -> RuntimePins {
     let mut tree_candidates: Vec<PathBuf> = Vec::new();
     let mut fallback_roots: Vec<PathBuf> = Vec::new();
@@ -251,6 +254,22 @@ fn build_pins(
         let before_err = incomplete.len();
         let had_pin_file = collect_direct_pins(dir, &mut extra, &mut incomplete);
         if had_pin_file || extra.len() > before_pins || incomplete.len() > before_err {
+            checked_projects.insert(dir.clone());
+        }
+    }
+    // Folders the project search does not reach: hidden, or nested too deep.
+    // Their `package.json` ranges are left out; package managers keep many.
+    for dir in pin_dirs {
+        if all_candidates.contains(dir) {
+            continue;
+        }
+        if started.elapsed() > budget {
+            incomplete.push((None, "direct project pin scan exceeded time budget".into()));
+            break;
+        }
+        if collect_version_files(dir, &mut extra, &mut incomplete)
+            | collect_volta_pin(dir, &mut extra, &mut incomplete)
+        {
             checked_projects.insert(dir.clone());
         }
     }
@@ -363,9 +382,9 @@ fn find_node<'a>(tree: &'a DirTree, target: &Path) -> Option<(PathBuf, Directory
 /// Read a file if present; returns `Ok(None)` on `NotFound`, `Err(msg)` on any
 /// other I/O error (permission denied, non-UTF-8, etc.).
 fn read_optional_file(path: &Path) -> Result<Option<String>, String> {
-    match std::fs::read_to_string(path) {
+    match util::read_regular_text(path) {
         Ok(text) => Ok(Some(text)),
-        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => Ok(None),
         Err(e) => Err(format!("could not read {} ({e})", path.display())),
     }
 }
@@ -562,9 +581,83 @@ fn parse_mise_toml_file(
     true
 }
 
+/// The rustup toolchain folder a `path = "..."` pin points at, or `None` when
+/// it points somewhere rustup does not manage.
+fn toolchain_at(path: &Path) -> Result<Option<String>, String> {
+    let real = util::real_path(path)
+        .map_err(|e| format!("could not resolve toolchain path {} ({e})", path.display()))?;
+    let mut parts = real.components().map(|c| c.as_os_str().to_string_lossy());
+    Ok(parts
+        .find(|c| c == "toolchains")
+        .and_then(|_| parts.next())
+        .map(|c| c.into_owned()))
+}
+
 /// Read all supported runtime version-pin files directly from `project`.
 /// Returns `true` if any pin file existed in `project`.
 fn collect_direct_pins(
+    project: &Path,
+    out: &mut Vec<ExtraPin>,
+    incomplete: &mut Vec<(Option<String>, String)>,
+) -> bool {
+    let mut found_any = collect_version_files(project, out, incomplete);
+
+    // package.json: volta, engines, packageManager
+    let pkg_json = project.join("package.json");
+    match read_optional_file(&pkg_json) {
+        Ok(Some(text)) => {
+            found_any = true;
+            parse_package_json_pins(project, &pkg_json, &text, 0, out, incomplete);
+        }
+        Ok(None) => {}
+        Err(err) => {
+            found_any = true;
+            incomplete.push((Some("node".into()), err.clone()));
+            incomplete.push((Some("bun".into()), err));
+        }
+    }
+
+    found_any
+}
+
+/// Only a `package.json` that names Volta. Returns `true` if there was one.
+fn collect_volta_pin(
+    project: &Path,
+    out: &mut Vec<ExtraPin>,
+    incomplete: &mut Vec<(Option<String>, String)>,
+) -> bool {
+    let pkg_json = project.join("package.json");
+    match read_optional_file(&pkg_json) {
+        Ok(Some(text)) if text.contains("\"volta\"") => {
+            parse_package_json_pins(project, &pkg_json, &text, 0, out, incomplete);
+            true
+        }
+        _ => false,
+    }
+}
+
+/// File names that make a folder worth reading for pins.
+pub(crate) fn is_pin_file(name: &[u8]) -> bool {
+    matches!(
+        name,
+        b".nvmrc"
+            | b".node-version"
+            | b".python-version"
+            | b".ruby-version"
+            | b".bun-version"
+            | b".tool-versions"
+            | b".mise.toml"
+            | b"mise.toml"
+            | b".mise.local.toml"
+            | b"mise.local.toml"
+            | b"rust-toolchain"
+            | b"rust-toolchain.toml"
+            | b"package.json"
+    )
+}
+
+/// Every pin file except `package.json`.
+fn collect_version_files(
     project: &Path,
     out: &mut Vec<ExtraPin>,
     incomplete: &mut Vec<(Option<String>, String)>,
@@ -660,7 +753,22 @@ fn collect_direct_pins(
                                     runtime: "rust".into(),
                                     declared_version: Some(ch.to_string()),
                                 });
-                            } else if val.get("toolchain").and_then(|t| t.get("path")).is_none() {
+                            } else if let Some(at) = val
+                                .get("toolchain")
+                                .and_then(|t| t.get("path"))
+                                .and_then(|p| p.as_str())
+                            {
+                                match toolchain_at(&project.join(at)) {
+                                    Ok(Some(name)) => out.push(ExtraPin {
+                                        project: project.to_path_buf(),
+                                        source: path,
+                                        runtime: "rust".into(),
+                                        declared_version: Some(name),
+                                    }),
+                                    Ok(None) => {}
+                                    Err(err) => incomplete.push((Some("rust".into()), err)),
+                                }
+                            } else {
                                 incomplete.push((
                                     Some("rust".into()),
                                     format!(
@@ -690,21 +798,6 @@ fn collect_direct_pins(
                 found_any = true;
                 incomplete.push((Some("rust".into()), err));
             }
-        }
-    }
-
-    // package.json: volta, engines, packageManager
-    let pkg_json = project.join("package.json");
-    match read_optional_file(&pkg_json) {
-        Ok(Some(text)) => {
-            found_any = true;
-            parse_package_json_pins(project, &pkg_json, &text, 0, out, incomplete);
-        }
-        Ok(None) => {}
-        Err(err) => {
-            found_any = true;
-            incomplete.push((Some("node".into()), err.clone()));
-            incomplete.push((Some("bun".into()), err));
         }
     }
 
@@ -742,8 +835,13 @@ fn parse_package_json_pins(
                 });
             }
         }
-        if depth < 4 {
-            if let Some(extends) = volta.get("extends").and_then(|v| v.as_str()) {
+        if let Some(extends) = volta.get("extends").and_then(|v| v.as_str()) {
+            if depth >= 4 {
+                incomplete.push((
+                    Some("node".into()),
+                    format!("{} continues a long volta.extends chain", source.display()),
+                ));
+            } else {
                 let base_dir = source.parent().unwrap_or(project);
                 let target = base_dir.join(extends);
                 match read_optional_file(&target) {
@@ -1084,9 +1182,8 @@ fn parse_rust_spec(raw: &str) -> RustSpec<'_> {
             };
         }
         if let Some(rest) = s.strip_prefix(ch).and_then(|r| r.strip_prefix('-')) {
-            if rest.len() >= 10 && is_iso_date(&rest[..10]) {
-                let date = &rest[..10];
-                let target = rest[10..].strip_prefix('-').filter(|t| !t.is_empty());
+            if let Some((date, tail)) = rest.split_at_checked(10).filter(|(d, _)| is_iso_date(d)) {
+                let target = tail.strip_prefix('-').filter(|t| !t.is_empty());
                 return RustSpec::Named {
                     channel: ch,
                     date: Some(date),

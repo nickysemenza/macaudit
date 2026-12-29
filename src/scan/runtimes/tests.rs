@@ -1738,3 +1738,150 @@ async fn finding6_library_and_trash_excluded_do_not_block_and_report_coverage() 
         "truncated project pin search must block removal: {nvm2:?}"
     );
 }
+
+/// Scan a Home prepared by `setup` and return why `manager`'s copy was kept,
+/// or `None` when its removal was offered.
+async fn kept_after(manager: &str, setup: impl FnOnce(&Path)) -> Option<String> {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().canonicalize().unwrap();
+    setup(&home);
+    let mock = ok_lsof_mock().on(
+        "rustup",
+        &["toolchain", "list"],
+        "stable-aarch64-apple-darwin (active, default)\n1.90.0-aarch64-apple-darwin\n",
+    );
+    let (ctx, mut rx) = ctx_with(&tmp, mock, complete_empty_probes(tmp.path()));
+    RuntimesScanner::default().scan(ctx).await.unwrap();
+    let rows = drain(&mut rx).await;
+    let row = rows
+        .iter()
+        .find(|f| f.meta_str("manager") == Some(manager))
+        .unwrap_or_else(|| panic!("no {manager} row: {rows:?}"));
+    assert_eq!(
+        row.remedies.is_empty(),
+        row.meta_str("kept_because").is_some()
+    );
+    row.meta_str("kept_because").map(str::to_string)
+}
+
+const NVM_COPY: &str = ".nvm/versions/node/v20.1.0";
+
+#[tokio::test]
+async fn a_folder_whose_bin_links_elsewhere_is_not_a_runtime() {
+    let tmp = tempfile::tempdir().unwrap();
+    let copy = tmp.path().join(NVM_COPY);
+    std::fs::create_dir_all(&copy).unwrap();
+    std::fs::write(copy.join("tax.csv"), "x").unwrap();
+    mk_exe(&tmp.path().join("other/bin/node"));
+    symlink(tmp.path().join("other/bin"), copy.join("bin")).unwrap();
+    let (ctx, mut rx) = ctx_with(&tmp, ok_lsof_mock(), complete_empty_probes(tmp.path()));
+    RuntimesScanner::default().scan(ctx).await.unwrap();
+    assert!(drain(&mut rx).await.is_empty());
+}
+
+#[tokio::test]
+async fn pins_in_hidden_or_deeply_nested_projects_keep_a_runtime() {
+    let unused = kept_after("nvm", |home| mk_exe(&home.join(NVM_COPY).join("bin/node"))).await;
+    assert_eq!(unused, None, "the copy is removable without a pin");
+    for project in ["code/a/b/c/d/e/f/g/h", ".worktrees/app"] {
+        let kept = kept_after("nvm", |home| {
+            mk_exe(&home.join(NVM_COPY).join("bin/node"));
+            std::fs::create_dir_all(home.join(project)).unwrap();
+            std::fs::write(home.join(project).join(".nvmrc"), "20.1.0\n").unwrap();
+        })
+        .await;
+        assert!(kept.is_some_and(|k| k.contains("20.1.0")), "{project}");
+    }
+}
+
+#[tokio::test]
+async fn a_long_volta_extends_chain_keeps_a_runtime() {
+    let kept = kept_after("volta", |home| {
+        mk_exe(&home.join(".volta/tools/image/node/20.1.0/bin/node"));
+        let app = home.join("code/app");
+        std::fs::create_dir_all(&app).unwrap();
+        std::fs::write(
+            app.join("package.json"),
+            r#"{"volta":{"extends":"./1.json"}}"#,
+        )
+        .unwrap();
+        for i in 1..6 {
+            let next = format!(r#"{{"volta":{{"extends":"./{}.json"}}}}"#, i + 1);
+            std::fs::write(app.join(format!("{i}.json")), next).unwrap();
+        }
+        std::fs::write(app.join("6.json"), r#"{"volta":{"node":"20.1.0"}}"#).unwrap();
+    })
+    .await;
+    assert!(kept.is_some_and(|k| k.contains("volta.extends")));
+}
+
+#[tokio::test]
+async fn a_rust_toolchain_path_pin_keeps_that_toolchain() {
+    let kept = kept_after("rustup", |home| {
+        let toolchain = home.join(".rustup/toolchains/1.90.0-aarch64-apple-darwin");
+        mk_exe(&toolchain.join("bin/rustc"));
+        std::fs::write(
+            home.join(".rustup/settings.toml"),
+            "default_toolchain = \"stable-aarch64-apple-darwin\"\n",
+        )
+        .unwrap();
+        let app = home.join("code/app");
+        std::fs::create_dir_all(&app).unwrap();
+        std::fs::write(
+            app.join("rust-toolchain.toml"),
+            format!("[toolchain]\npath = \"{}\"\n", toolchain.display()),
+        )
+        .unwrap();
+    })
+    .await;
+    assert!(kept.is_some_and(|k| k.contains("pinned by project app")));
+}
+
+#[tokio::test]
+async fn a_pipe_in_place_of_a_pin_file_keeps_a_runtime_without_waiting() {
+    let started = std::time::Instant::now();
+    let kept = kept_after("nvm", |home| {
+        mk_exe(&home.join(NVM_COPY).join("bin/node"));
+        let app = home.join("code/app");
+        std::fs::create_dir_all(&app).unwrap();
+        let pipe = std::ffi::CString::new(app.join(".nvmrc").to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(pipe.as_ptr(), 0o600) }, 0);
+    })
+    .await;
+    assert!(kept.is_some_and(|k| k.contains("not a regular file")));
+    assert!(started.elapsed() < std::time::Duration::from_secs(30));
+}
+
+#[tokio::test]
+async fn a_launchd_job_naming_the_runtime_another_way_keeps_it() {
+    for spelled in [
+        ".NVM/versions/node/v20.1.0/bin/node",
+        ".nvm/versions/../versions/node/v20.1.0/bin/node",
+    ] {
+        let kept = kept_after("nvm", |home| {
+            mk_exe(&home.join(NVM_COPY).join("bin/node"));
+            if !home.join(spelled).exists() {
+                return; // A case-sensitive disk: nothing to spell differently.
+            }
+            let agents = home.join("Library/LaunchAgents");
+            std::fs::create_dir_all(&agents).unwrap();
+            let mut job = plist::Dictionary::new();
+            let program = home.join(spelled).to_string_lossy().into_owned();
+            job.insert("Program".into(), program.into());
+            plist::Value::Dictionary(job)
+                .to_file_binary(agents.join("job.plist"))
+                .unwrap();
+        })
+        .await;
+        assert!(kept.is_some_and(|k| k.contains("launchd job")), "{spelled}");
+    }
+}
+
+#[test]
+fn toolchain_names_may_hold_any_characters() {
+    assert!(!super::discover::is_valid_version_name(
+        "rustup",
+        "nightly-123456789é"
+    ));
+    rust_spec_matches("nightly-123456789é", "nightly-123456789é1");
+}

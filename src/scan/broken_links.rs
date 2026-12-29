@@ -16,6 +16,7 @@ use serde_json::json;
 use crate::config::{Paths, ToolsConfig};
 use crate::model::{Finding, FindingKind, Guard, Remedy, RemedyCommand, Severity};
 use crate::scan::global_tools::launchers;
+use crate::scan::global_tools::util::without_data_volume;
 use crate::scan::global_tools::util::{read_json, read_toml};
 use crate::scan::usage::current_uid;
 use crate::scan::walk::listing::MaterializationGuard;
@@ -271,6 +272,8 @@ pub fn inspect_broken_target(link: &Path, volumes_root: &Path) -> BrokenTarget {
         Err(reason) => return BrokenTarget::Uncertain(reason),
     };
 
+    let missing = without_data_volume(&missing);
+
     if let Some(prefix) = known_network_or_autofs_prefix(&missing) {
         return BrokenTarget::NetworkOrAutofs(prefix.to_string());
     }
@@ -283,6 +286,28 @@ pub fn inspect_broken_target(link: &Path, volumes_root: &Path) -> BrokenTarget {
         MountLocality::Local => BrokenTarget::MissingLocal(missing),
         MountLocality::NetworkOrAutofs(desc) => BrokenTarget::NetworkOrAutofs(desc),
         MountLocality::Uncertain(reason) => BrokenTarget::Uncertain(reason),
+    }
+}
+
+/// Why the missing target of a launcher may still exist somewhere, or `Ok`
+/// when it is gone from a mounted local disk. `path` is a link or the target
+/// a shim names.
+pub fn verify_missing_locally(path: &Path) -> Result<(), String> {
+    match inspect_broken_target(path, Path::new("/Volumes")) {
+        BrokenTarget::MissingLocal(_) => Ok(()),
+        other => Err(refusal(other)),
+    }
+}
+
+fn refusal(target: BrokenTarget) -> String {
+    match target {
+        BrokenTarget::MissingLocal(at) => format!("{} is missing", at.display()),
+        BrokenTarget::Exists => "the link's target exists again".into(),
+        BrokenTarget::UnmountedVolume(vol) => format!("target volume {vol} is not mounted"),
+        BrokenTarget::NetworkOrAutofs(at) => {
+            format!("target is on a network or automounted path ({at})")
+        }
+        BrokenTarget::Uncertain(reason) => format!("cannot verify broken link target: {reason}"),
     }
 }
 
@@ -300,14 +325,7 @@ pub fn verify_broken_link(
     }
     match inspect_broken_target(path, volumes_root) {
         BrokenTarget::MissingLocal(_) => Ok(()),
-        BrokenTarget::Exists => Err("the link's target exists again".into()),
-        BrokenTarget::UnmountedVolume(vol) => Err(format!("target volume {vol} is not mounted")),
-        BrokenTarget::NetworkOrAutofs(desc) => Err(format!(
-            "target is on a network or automounted path ({desc})"
-        )),
-        BrokenTarget::Uncertain(reason) => {
-            Err(format!("cannot verify broken link target: {reason}"))
-        }
+        other => Err(refusal(other)),
     }
 }
 
@@ -355,9 +373,11 @@ fn missing_target(link: &Path) -> Result<(PathBuf, PathBuf), String> {
 }
 
 fn known_network_or_autofs_prefix(path: &Path) -> Option<&'static str> {
-    ["/net", "/Network", "/home", "/System/Volumes/Data/home"]
+    let first = path.components().nth(1)?.as_os_str();
+    [("net", "/net"), ("Network", "/Network"), ("home", "/home")]
         .into_iter()
-        .find(|&prefix| path == Path::new(prefix) || path.starts_with(prefix))
+        .find(|(name, _)| first.eq_ignore_ascii_case(name))
+        .map(|(_, prefix)| prefix)
 }
 
 /// If `missing` lies under `volumes_root/<vol>`, verify `<vol>` is an actual
@@ -935,6 +955,28 @@ mod tests {
                 .remedies
                 .iter()
                 .any(|r| matches!(r.command, RemedyCommand::Trash { .. })));
+        }
+    }
+
+    #[test]
+    fn other_spellings_of_volume_and_network_paths_are_recognized() {
+        let tmp = tempfile::tempdir().unwrap();
+        for (i, (target, want)) in [
+            (
+                "/System/Volumes/Data/Volumes/MacauditGone/x",
+                BrokenTarget::UnmountedVolume("MacauditGone".into()),
+            ),
+            (
+                "/NETWORK/MacauditGone/x",
+                BrokenTarget::NetworkOrAutofs("/Network".into()),
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let link = tmp.path().join(i.to_string());
+            std::os::unix::fs::symlink(target, &link).unwrap();
+            assert_eq!(inspect_broken_target(&link, Path::new("/Volumes")), want);
         }
     }
 }

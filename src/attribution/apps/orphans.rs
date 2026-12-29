@@ -35,6 +35,7 @@ use crate::attribution::model::{EntryKind, FootprintEntry, ResolveEnv};
 use crate::config::Paths;
 use crate::model::{Finding, FindingKind, Guard, Remedy, RemedyCommand, ScannerId, Severity};
 use crate::runner::CommandRunner;
+use crate::scan::apps::{is_app_bundle_name, read_bundle_id};
 use crate::scan::sizing;
 use crate::scan::usage;
 
@@ -1364,7 +1365,7 @@ impl FreshAppInventory {
                         "running from",
                         &mut seen_running,
                         &mut installed,
-                    );
+                    )?;
                 }
 
                 let mut launchd_labels = HashSet::new();
@@ -1448,19 +1449,19 @@ impl FreshAppInventory {
                     "running from",
                     &mut seen_running,
                     &mut extra_installed,
-                );
+                )?;
             }
             for app_path in sp_paths {
                 if seen_bundles.insert(app_path.clone()) {
-                    if let Some(bid) = crate::scan::apps::read_bundle_id(&app_path) {
+                    if let Some(bid) = read_bundle_id(&app_path)? {
                         extra_installed.push((bid.to_ascii_lowercase(), app_path, "installed at"));
                     }
                 }
             }
-            extra_installed
+            Ok::<_, String>(extra_installed)
         })
         .await
-        .map_err(|e| format!("could not read app bundle metadata: {e}"))?;
+        .map_err(|e| format!("could not read app bundle metadata: {e}"))??;
 
         installed.extend(extra);
 
@@ -1548,21 +1549,17 @@ fn record_app_bundles_in_path(
     verb: &'static str,
     seen: &mut HashSet<PathBuf>,
     out: &mut Vec<(String, PathBuf, &'static str)>,
-) {
+) -> Result<(), String> {
     let mut cur = PathBuf::new();
     for comp in path.components() {
         cur.push(comp.as_os_str());
-        if comp
-            .as_os_str()
-            .to_str()
-            .is_some_and(|s| s.ends_with(".app"))
-            && seen.insert(cur.clone())
-        {
-            if let Some(bid) = crate::scan::apps::read_bundle_id(&cur) {
+        if is_app_bundle_name(&cur) && seen.insert(cur.clone()) {
+            if let Some(bid) = read_bundle_id(&cur)? {
                 out.push((bid.to_ascii_lowercase(), cur.clone(), verb));
             }
         }
     }
+    Ok(())
 }
 
 fn scan_app_roots(
@@ -1580,6 +1577,10 @@ fn scan_app_roots(
     }
     Ok(())
 }
+
+/// Vendor folders nest apps (`Vendor/Suite/Tool.app`). Spotlight and
+/// `system_profiler` cover anything deeper.
+const MAX_APP_FOLDER_DEPTH: usize = 4;
 
 fn scan_app_dir(
     dir: &Path,
@@ -1605,22 +1606,20 @@ fn scan_app_dir(
             )
         })?;
         let path = entry.path();
-        let name = entry.file_name();
-        let is_app = name.to_str().is_some_and(|s| s.ends_with(".app"));
+        let is_app = is_app_bundle_name(&path);
         let Ok(meta) = std::fs::symlink_metadata(&path) else {
             continue;
         };
         if is_app {
             // Follow symlinks for app bundles (e.g. Setapp or Homebrew links).
             if path.is_dir() && seen_bundles.insert(path.clone()) {
-                if let Some(bid) = crate::scan::apps::read_bundle_id(&path) {
+                if let Some(bid) = read_bundle_id(&path)? {
                     out.push((bid.to_ascii_lowercase(), path.clone(), "installed at"));
                 }
-                scan_nested_helpers(&path.join("Contents"), 0, seen_bundles, out);
+                scan_nested_helpers(&path.join("Contents"), 0, seen_bundles, out)?;
             }
-        } else if depth == 0 && meta.is_dir() {
-            // Scan one folder deep (Setapp, Utilities, vendor folders).
-            scan_app_dir(&path, 1, seen_bundles, out)?;
+        } else if depth < MAX_APP_FOLDER_DEPTH && meta.is_dir() {
+            scan_app_dir(&path, depth + 1, seen_bundles, out)?;
         }
     }
     Ok(())
@@ -1633,12 +1632,12 @@ fn scan_nested_helpers(
     depth: usize,
     seen_bundles: &mut HashSet<PathBuf>,
     out: &mut Vec<(String, PathBuf, &'static str)>,
-) {
+) -> Result<(), String> {
     if depth > 4 {
-        return;
+        return Ok(());
     }
     let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
+        return Ok(());
     };
     for entry in entries.flatten() {
         let path = entry.path();
@@ -1648,20 +1647,17 @@ fn scan_nested_helpers(
         if !meta.is_dir() || meta.file_type().is_symlink() {
             continue;
         }
-        if entry
-            .file_name()
-            .to_str()
-            .is_some_and(|s| s.ends_with(".app"))
-        {
+        if is_app_bundle_name(&path) {
             if seen_bundles.insert(path.clone()) {
-                if let Some(bid) = crate::scan::apps::read_bundle_id(&path) {
+                if let Some(bid) = read_bundle_id(&path)? {
                     out.push((bid.to_ascii_lowercase(), path, "installed at"));
                 }
             }
         } else {
-            scan_nested_helpers(&path, depth + 1, seen_bundles, out);
+            scan_nested_helpers(&path, depth + 1, seen_bundles, out)?;
         }
     }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -2523,5 +2519,55 @@ mod tests {
         assert!(has_reveal(&findings[0]));
         let reason = findings[0].meta_str("review_reason").unwrap();
         assert!(reason.contains("system_profiler failed"), "{reason}");
+    }
+
+    #[test]
+    fn installed_apps_are_found_in_any_case_and_depth_or_reported_unreadable() {
+        let tmp = tempfile::tempdir().unwrap();
+        let app = |at: &str, id: &str| {
+            let contents = tmp.path().join(at).join("Contents");
+            std::fs::create_dir_all(&contents).unwrap();
+            let mut info = plist::Dictionary::new();
+            info.insert("CFBundleIdentifier".into(), id.into());
+            plist::Value::Dictionary(info)
+                .to_file_binary(contents.join("Info.plist"))
+                .unwrap();
+            contents.join("Info.plist")
+        };
+        app("Vendor/Suite/Deep.app", "com.example.deep");
+        let upper = app("Upper.APP", "com.example.upper");
+        let scan = || {
+            let mut found = Vec::new();
+            scan_app_roots(&[tmp.path().into()], &mut HashSet::new(), &mut found).map(|()| {
+                let mut ids: Vec<String> = found.into_iter().map(|(id, _, _)| id).collect();
+                ids.sort();
+                ids
+            })
+        };
+        assert_eq!(scan().unwrap(), ["com.example.deep", "com.example.upper"]);
+        std::fs::write(upper, "garbage").unwrap();
+        assert!(scan().unwrap_err().contains("Upper.APP"));
+    }
+
+    /// Reads the real machine: cleanup must not be refused everywhere because
+    /// of one odd app.
+    #[tokio::test]
+    #[ignore = "reads this Mac's installed apps"]
+    async fn real_app_inventory_can_be_captured() {
+        let paths = Paths::from_home(std::env::var("HOME").unwrap());
+        let started = std::time::Instant::now();
+        let inventory = FreshAppInventory::capture(
+            &paths,
+            &crate::runner::RealCommandRunner,
+            None,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        eprintln!(
+            "{} apps, {:?}",
+            inventory.installed.len(),
+            started.elapsed()
+        );
     }
 }

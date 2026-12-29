@@ -654,7 +654,6 @@ fn check_launcher(
         if expect_dangling && exists {
             return Err("launcher target exists again; it is no longer dangling".into());
         }
-        Ok(())
     } else if let Some(l) = launchers::inspect(path) {
         if let Some(exp) = expected_target {
             if l.target.as_deref() != Some(exp) {
@@ -667,10 +666,13 @@ fn check_launcher(
                 ));
             }
         }
-        Ok(())
     } else {
-        Err("launcher is not a symlink or shim any more".into())
+        return Err("launcher is not a symlink or shim any more".into());
     }
+    if expect_dangling {
+        launchers::verify_dangling(path)?;
+    }
+    Ok(())
 }
 
 /// Fresh evidence for the guards that claim something is unused, gathered
@@ -1381,7 +1383,19 @@ async fn recheck_before_action(
             usage
                 .verdict(guard, deps, token)
                 .await
-                .unwrap_or_else(|| Err("no fresh usage evidence".into()))
+                .unwrap_or_else(|| Err("no fresh usage evidence".into()))?;
+            // The checks above take seconds, so look for open files once more.
+            let (Guard::IdlePath { path, .. } | Guard::UnusedRuntime { root: path, .. }) = guard
+            else {
+                return Ok(());
+            };
+            let in_use = usage::capture_in_use(deps.runner.as_ref(), token)
+                .await
+                .map_err(|e| format!("could not check open files: {e:#}"))?;
+            match in_use.holder(path) {
+                Some(held) => Err(format!("in use by a running process: {}", held.display())),
+                None => Ok(()),
+            }
         }
         Guard::BrokenLink {
             path,
@@ -3351,5 +3365,50 @@ mod tests {
             msg.contains("not found on PATH") && msg.contains("os error 2"),
             "expected full error chain in failure message, got: {msg}"
         );
+    }
+
+    #[tokio::test]
+    async fn a_file_opened_during_the_last_checks_stops_the_removal() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        /// Reports the file as open from the second `lsof` on.
+        struct OpensLate(AtomicUsize, PathBuf);
+        #[async_trait::async_trait]
+        impl CommandRunner for OpensLate {
+            async fn run(
+                &self,
+                program: &str,
+                args: &[&str],
+                token: &CancellationToken,
+            ) -> anyhow::Result<crate::runner::CmdOutput> {
+                let open = match self.0.fetch_add(1, Ordering::SeqCst) {
+                    0 => Path::new("/dev/null"),
+                    _ => self.1.as_path(),
+                };
+                MockCommandRunner::new()
+                    .on("lsof", args, &format!("p1\nf3\nn{}\n", open.display()))
+                    .run(program, args, token)
+                    .await
+            }
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().canonicalize().unwrap().join("idle");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("file"), "x").unwrap();
+        let action = PlannedAction {
+            guard: Some(Guard::IdlePath {
+                path: dir.clone(),
+                min_idle_secs: 0,
+                bundle_id: None,
+            }),
+            ..plan(&path_finding("idle", &dir), 0)
+        };
+        let mut deps = deps_with(
+            MockCommandRunner::new(),
+            tmp.path(),
+            Arc::new(FakeTrash(Mutex::new(Vec::new()))),
+        );
+        deps.runner = Arc::new(OpensLate(AtomicUsize::new(0), dir.join("file")));
+        let refused = recheck_before_action(&action, &deps, &CancellationToken::new()).await;
+        assert!(refused.unwrap_err().contains("running process"));
     }
 }

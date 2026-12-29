@@ -12,6 +12,7 @@
 //! ScanCtx, CommandRunner, Config, Paths). Send Progress/Finding only. Touch
 //! only this file and tests/fixtures/apps/.
 
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use async_trait::async_trait;
@@ -19,6 +20,7 @@ use serde::Deserialize;
 use serde_json::json;
 
 use crate::model::{Finding, FindingKind, RemedyCommand, ScannerId, Severity};
+use crate::scan::global_tools::util::read_regular;
 use crate::scan::{ScanCtx, Scanner};
 
 #[derive(Default)]
@@ -75,30 +77,50 @@ pub fn is_inventory_error(finding: &Finding) -> bool {
 }
 
 /// Where a bundle keeps its `Info.plist`: `Contents/` for Mac apps, or
-/// `Wrapper/<Name>.app/` for iPhone and iPad apps installed on a Mac.
-fn info_plist_path(app_bundle: &Path) -> PathBuf {
+/// `Wrapper/<Name>.app/` for iPhone and iPad apps installed on a Mac. `None`
+/// when it has neither.
+fn info_plist_path(app_bundle: &Path) -> std::io::Result<Option<PathBuf>> {
     let mac = app_bundle.join("Contents/Info.plist");
-    if mac.exists() {
-        return mac;
+    if mac.try_exists()? {
+        return Ok(Some(mac));
     }
-    std::fs::read_dir(app_bundle.join("Wrapper"))
-        .into_iter()
-        .flatten()
-        .flatten()
-        .map(|entry| entry.path())
-        .filter(|path| path.extension().is_some_and(|ext| ext == "app"))
-        .map(|path| path.join("Info.plist"))
-        .find(|path| path.is_file())
-        .unwrap_or(mac)
+    let entries = match std::fs::read_dir(app_bundle.join("Wrapper")) {
+        Ok(entries) => entries,
+        Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
+            return Ok(None)
+        }
+        Err(e) => return Err(e),
+    };
+    for entry in entries {
+        let path = entry?.path();
+        if is_app_bundle_name(&path) && path.join("Info.plist").try_exists()? {
+            return Ok(Some(path.join("Info.plist")));
+        }
+    }
+    Ok(None)
 }
 
-/// Read an app bundle's `CFBundleIdentifier`.
-pub fn read_bundle_id(app_bundle: &Path) -> Option<String> {
-    let value = plist::Value::from_file(info_plist_path(app_bundle)).ok()?;
-    let dict = value.as_dictionary()?;
-    dict.get("CFBundleIdentifier")
+pub fn is_app_bundle_name(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("app"))
+}
+
+/// Read an app bundle's `CFBundleIdentifier`. `Ok(None)` when it has none; an
+/// error when it has an `Info.plist` that cannot be read.
+pub fn read_bundle_id(app_bundle: &Path) -> Result<Option<String>, String> {
+    let unreadable =
+        |e: &dyn std::fmt::Display| format!("could not identify {} ({e})", app_bundle.display());
+    let Some(plist_path) = info_plist_path(app_bundle).map_err(|e| unreadable(&e))? else {
+        return Ok(None);
+    };
+    let bytes = read_regular(&plist_path).map_err(|e| unreadable(&e))?;
+    let value =
+        plist::Value::from_reader(std::io::Cursor::new(bytes)).map_err(|e| unreadable(&e))?;
+    Ok(value
+        .as_dictionary()
+        .and_then(|dict| dict.get("CFBundleIdentifier"))
         .and_then(|v| v.as_string())
-        .map(str::to_string)
+        .map(str::to_string))
 }
 
 /// Parse `system_profiler SPApplicationsDataType -json` stdout into app bundle
@@ -221,7 +243,9 @@ fn bundle_meta(raw: &RawApp) -> BundleMeta {
     let Some(path) = raw.path.as_ref() else {
         return BundleMeta::default();
     };
-    let plist_path = info_plist_path(Path::new(path));
+    let Ok(Some(plist_path)) = info_plist_path(Path::new(path)) else {
+        return BundleMeta::default();
+    };
     let Ok(value) = plist::Value::from_file(&plist_path) else {
         return BundleMeta::default();
     };
@@ -658,7 +682,11 @@ mod tests {
         plist::Value::Dictionary(info)
             .to_file_binary(inner.join("Info.plist"))
             .unwrap();
-        assert_eq!(read_bundle_id(&app).as_deref(), Some("com.example.phone"));
+        assert_eq!(read_bundle_id(&app), Ok(Some("com.example.phone".into())));
+
+        assert_eq!(read_bundle_id(&tmp.path().join("None.app")), Ok(None));
+        std::fs::write(inner.join("Info.plist"), "garbage").unwrap();
+        assert!(read_bundle_id(&app).is_err());
     }
 
     #[tokio::test]
