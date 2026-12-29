@@ -13,6 +13,7 @@ pub mod walk;
 // Concrete scanners (stubs until their lane lands).
 pub mod apps;
 pub mod brew;
+pub mod broken_links;
 pub mod docker;
 pub mod fs;
 pub mod git;

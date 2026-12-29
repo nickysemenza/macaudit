@@ -1,11 +1,12 @@
-//! Shell: `$PATH` entries (one finding each) plus the startup-time finding.
+//! Shell: `$PATH` entries across inherited and probed shells (with sources),
+//! failed shell probes, and broken symlinks in tool/completion directories.
 //! The entry *is* the path, so there is no separate Path column.
 
 use ratatui::layout::Constraint;
 use ratatui::style::Color;
 
 use super::*;
-use crate::model::Severity;
+use crate::model::{FindingKind, Severity};
 
 fn entry(f: &Finding, ctx: &CellCtx) -> CellText {
     let mut c = name_cell(f, ctx);
@@ -16,6 +17,18 @@ fn entry(f: &Finding, ctx: &CellCtx) -> CellText {
 }
 
 fn status(f: &Finding, _: &CellCtx) -> CellText {
+    if f.kind == FindingKind::BrokenLink {
+        if meta_str(f, "unmounted_volume").is_some() {
+            return dim("unmounted");
+        }
+        if meta_bool(f, "writable") == Some(false) {
+            return colored("broken (ro)", theme::severity_color(f.severity));
+        }
+        return colored("broken", theme::severity_color(f.severity));
+    }
+    if meta_bool(f, "probe_failed") == Some(true) {
+        return colored("probe failed", theme::severity_color(f.severity));
+    }
     if let Some(only) = f.meta.get("only_in_shell").and_then(|v| v.as_array()) {
         let only_proc = meta_len(f, "only_in_process");
         return if only.is_empty() && only_proc == 0 {
@@ -32,7 +45,11 @@ fn status(f: &Finding, _: &CellCtx) -> CellText {
     }
     let attention = theme::severity_color(Severity::Attention);
     if meta_bool(f, "exists") == Some(false) {
-        return colored("missing", attention);
+        return if f.severity == Severity::Info {
+            dim("missing")
+        } else {
+            colored("missing", attention)
+        };
     }
     if meta_str(f, "shadowed_by").is_some() {
         return colored("shadowed", attention);
@@ -44,21 +61,42 @@ fn status(f: &Finding, _: &CellCtx) -> CellText {
 }
 
 fn shadowed_by(f: &Finding, _: &CellCtx) -> CellText {
+    if f.kind == FindingKind::BrokenLink {
+        return dim(meta_str(f, "target")
+            .map(|s| format!("→ {}", fmt::abbrev_home(std::path::Path::new(s))))
+            .unwrap_or_default());
+    }
+    if meta_bool(f, "probe_failed") == Some(true) {
+        return dim(meta_str(f, "error").unwrap_or_default());
+    }
     dim(meta_str(f, "shadowed_by")
         .map(|s| fmt::abbrev_home(std::path::Path::new(s)))
         .unwrap_or_default())
 }
 
 fn key_status(f: &Finding) -> SortKey {
-    // Problems first: missing, shadowed, duplicate, then fine.
-    SortKey::Int(if meta_bool(f, "exists") == Some(false) {
+    // Problems first: failed probes, actionable broken links, attention missing,
+    // shadowed, duplicate, review/info missing, then ok.
+    SortKey::Int(if meta_bool(f, "probe_failed") == Some(true) {
         0
+    } else if f.kind == FindingKind::BrokenLink {
+        if meta_str(f, "unmounted_volume").is_some() {
+            5
+        } else {
+            1
+        }
+    } else if meta_bool(f, "exists") == Some(false) {
+        if f.severity == Severity::Info {
+            6
+        } else {
+            2
+        }
     } else if meta_str(f, "shadowed_by").is_some() {
-        1
-    } else if meta_u64(f, "occurrences").unwrap_or(1) > 1 {
-        2
-    } else {
         3
+    } else if meta_u64(f, "occurrences").unwrap_or(1) > 1 {
+        4
+    } else {
+        7
     })
 }
 fn key_index(f: &Finding) -> SortKey {
@@ -67,6 +105,37 @@ fn key_index(f: &Finding) -> SortKey {
 
 fn detail(f: &Finding, m: &mut MetaView<'_>, _ctx: &DetailCtx) -> Vec<Field> {
     let mut out = Vec::new();
+    if f.kind == FindingKind::BrokenLink {
+        m.skip("link");
+        out.extend(kv_str(m, "target", "Target"));
+        out.extend(kv_str(m, "resolved_target", "Resolved target"));
+        out.extend(kv_str(m, "directory", "Directory"));
+        if let Some(vol) = m.str("unmounted_volume") {
+            out.push(kv("Volume", format!("{vol} (not mounted)")));
+        }
+        if let Some(w) = m.bool("writable") {
+            out.push(if w {
+                kv("Writable", "yes")
+            } else {
+                kv_styled(
+                    "Writable",
+                    "no — requires elevated permissions",
+                    Color::Yellow,
+                )
+            });
+        }
+        return out;
+    }
+    if m.bool("probe_failed") == Some(true) {
+        out.extend(kv_str(m, "label", "Probe"));
+        m.skip("shell");
+        m.skip("mode");
+        out.extend(kv_str(m, "program", "Program"));
+        if let Some(err) = m.str("error") {
+            out.push(kv_styled("Error", err, Color::Yellow));
+        }
+        return out;
+    }
     if f.meta.get("only_in_shell").is_some() {
         out.extend(kv_str(m, "login_shell", "Login shell"));
         out.extend(kv_str(m, "source", "PATH read via"));
@@ -92,6 +161,8 @@ fn detail(f: &Finding, m: &mut MetaView<'_>, _ctx: &DetailCtx) -> Vec<Field> {
     }
     m.skip("entry");
     out.extend(kv_str(m, "shell", "Login shell"));
+    out.extend(kv_list(m, "shells", "In shells"));
+    out.extend(kv_list(m, "sources", "Sources"));
     out.extend(kv_u64(m, "index", "Position in $PATH"));
     if let Some(in_proc) = m.bool("in_process_path") {
         out.push(if in_proc {
@@ -108,6 +179,8 @@ fn detail(f: &Finding, m: &mut MetaView<'_>, _ctx: &DetailCtx) -> Vec<Field> {
     if let Some(exists) = m.bool("exists") {
         out.push(if exists {
             kv("Exists", "yes")
+        } else if f.severity == Severity::Info {
+            kv("Exists", "no — listed by macOS or an installer")
         } else {
             kv_styled("Exists", "no — directory is missing", Color::Yellow)
         });
@@ -130,7 +203,7 @@ static COLUMNS: &[Column] = &[
         .primary()
         .middle()
         .sortable(key_index, SortDir::Asc),
-    Column::new(ColumnId::Status, "Status", Constraint::Length(10), status)
+    Column::new(ColumnId::Status, "Status", Constraint::Length(12), status)
         .sortable(key_status, SortDir::Asc),
     Column::new(
         ColumnId::ShadowedBy,
