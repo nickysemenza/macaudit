@@ -449,6 +449,25 @@ pub enum Guard {
         name: String,
         interpreter: PathBuf,
     },
+    /// A path offered because it looks abandoned (temp folder, app data):
+    /// still unchanged for `min_idle_secs`, not open in any process, holding
+    /// no Git checkout or other user's files, and — when `bundle_id` is set —
+    /// that app is still not installed anywhere Spotlight can see.
+    IdlePath {
+        path: PathBuf,
+        min_idle_secs: u64,
+        bundle_id: Option<String>,
+    },
+    /// A symlink offered because its target is missing: still a symlink to
+    /// `expected_target`, and that target still does not exist.
+    BrokenLink {
+        path: PathBuf,
+        expected_target: PathBuf,
+    },
+    /// A runtime copy offered because nothing uses it: no process holds
+    /// `root`, every probed shell still answers, and none picks `command`
+    /// from `root`.
+    UnusedRuntime { root: PathBuf, command: String },
 }
 
 /// The concrete thing a remedy does. Every path/arg comes from the scan itself.

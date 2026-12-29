@@ -42,6 +42,8 @@ use crate::model::{Finding, FindingId, FindingKind, Guard, RemedyCommand};
 use crate::remedy::{ClipboardOps, PlannedAction, RemedyEngine, TrashOps};
 use crate::runner::CommandRunner;
 use crate::scan::global_tools::{self, launchers, pymeta, shellpath::ShellPath, ProbeCtx};
+use crate::scan::shell_probe::{self, ShellProbes};
+use crate::scan::usage;
 
 const BREW_TIMEOUT: Duration = Duration::from_secs(90);
 const AUTOREMOVE_REFUSAL: &str = "brew autoremove has dynamic targets that cannot be bound to the confirmed findings; select individual package removals instead";
@@ -326,7 +328,8 @@ fn owner_key(a: &PlannedAction) -> String {
         Some(Guard::ToolInstall { identity_key, .. }) => identity_key.clone(),
         Some(Guard::Launcher { owner_key, .. }) => owner_key.clone(),
         Some(Guard::PipPackage { site, name, .. }) => format!("pip:{}:{name}", site.display()),
-        None => format!("finding:{}", a.finding_id),
+        Some(Guard::IdlePath { .. } | Guard::BrokenLink { .. } | Guard::UnusedRuntime { .. })
+        | None => format!("finding:{}", a.finding_id),
     }
 }
 
@@ -344,7 +347,11 @@ fn phase(a: &PlannedAction) -> u8 {
             | RemedyCommand::RevealInFinder { .. }
             | RemedyCommand::Probe { .. },
         ) => 5,
-        (None, _) => 3,
+        (
+            None
+            | Some(Guard::IdlePath { .. } | Guard::BrokenLink { .. } | Guard::UnusedRuntime { .. }),
+            _,
+        ) => 3,
     }
 }
 
@@ -666,6 +673,141 @@ fn check_launcher(
     }
 }
 
+/// Fresh evidence for the guards that claim something is unused, gathered
+/// once per batch and only when the batch needs it.
+struct UsageEvidence {
+    in_use: Result<Arc<usage::InUse>, String>,
+    /// `None` when no action needs them.
+    shells: Option<ShellProbes>,
+    spotlight: bool,
+}
+
+impl UsageEvidence {
+    async fn capture(
+        actions: &[PlannedAction],
+        deps: &ExecDeps,
+        token: &CancellationToken,
+    ) -> Option<Self> {
+        let any =
+            |want: fn(&Guard) -> bool| actions.iter().any(|a| a.guard.as_ref().is_some_and(want));
+        let runtimes = any(|g| matches!(g, Guard::UnusedRuntime { .. }));
+        if !runtimes && !any(|g| matches!(g, Guard::IdlePath { .. })) {
+            return None;
+        }
+        let apps = any(|g| {
+            matches!(
+                g,
+                Guard::IdlePath {
+                    bundle_id: Some(_),
+                    ..
+                }
+            )
+        });
+        // Never the scan's cached probes: the shells may have changed since.
+        let shells = if runtimes {
+            Some(
+                shell_probe::probe_shells(
+                    &deps.runner,
+                    &deps.paths.home,
+                    &shell_probe::installed_shells(),
+                    token,
+                )
+                .await,
+            )
+        } else {
+            None
+        };
+        Some(Self {
+            shells,
+            spotlight: apps && usage::spotlight_works(deps.runner.as_ref(), token).await,
+            in_use: usage::capture_in_use(deps.runner.as_ref(), token)
+                .await
+                .map(Arc::new)
+                .map_err(|e| format!("could not check open files: {e:#}")),
+        })
+    }
+
+    /// `None` for guards this evidence does not cover.
+    async fn verdict(
+        &self,
+        guard: &Guard,
+        deps: &ExecDeps,
+        token: &CancellationToken,
+    ) -> Option<Result<(), String>> {
+        match guard {
+            Guard::IdlePath {
+                path,
+                min_idle_secs,
+                bundle_id,
+            } => Some(
+                self.idle(path, *min_idle_secs, bundle_id.as_deref(), deps, token)
+                    .await,
+            ),
+            Guard::UnusedRuntime { root, command } => Some(self.unused(root, command)),
+            _ => None,
+        }
+    }
+
+    async fn idle(
+        &self,
+        path: &Path,
+        min_idle_secs: u64,
+        bundle_id: Option<&str>,
+        deps: &ExecDeps,
+        token: &CancellationToken,
+    ) -> Result<(), String> {
+        if let Some(id) = bundle_id {
+            if !self.spotlight {
+                return Err("Spotlight cannot confirm which apps are installed".into());
+            }
+            let copies = usage::installed_copies(deps.runner.as_ref(), id, token)
+                .await
+                .map_err(|e| format!("could not look up {id}: {e:#}"))?;
+            if let Some(copy) = copies.first() {
+                return Err(format!("{id} is installed at {}", copy.display()));
+            }
+        }
+        let in_use = self.in_use.clone()?;
+        let (path, token) = (path.to_path_buf(), token.clone());
+        tokio::task::spawn_blocking(move || {
+            usage::check_idle(&path, Duration::from_secs(min_idle_secs), &in_use, &|| {
+                token.is_cancelled()
+            })
+        })
+        .await
+        .map_err(|e| format!("could not inspect the folder: {e}"))?
+        .map(|_| ())
+    }
+
+    fn unused(&self, root: &Path, command: &str) -> Result<(), String> {
+        if let Some(held) = self.in_use.as_ref().map_err(Clone::clone)?.holder(root) {
+            return Err(format!("in use by a running process: {}", held.display()));
+        }
+        let shells = self
+            .shells
+            .as_ref()
+            .filter(|s| s.complete())
+            .ok_or("could not check every shell's PATH")?;
+        match shells.picking(command, root).first() {
+            Some(shell) => Err(format!("{} now runs this copy", shell.label())),
+            None => Ok(()),
+        }
+    }
+}
+
+fn check_broken_link(path: &Path, expected_target: &Path) -> Result<(), String> {
+    let target =
+        std::fs::read_link(path).map_err(|_| format!("{} is no longer a link", path.display()))?;
+    if target != expected_target {
+        return Err(format!("link now points to {}", target.display()));
+    }
+    match std::fs::metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("cannot tell whether the target exists: {e}")),
+        Ok(_) => Err("the link's target exists again".into()),
+    }
+}
+
 /// Re-check every guard against fresh data right before execution.
 pub async fn preflight_refresh(
     actions: &[PlannedAction],
@@ -696,9 +838,15 @@ pub async fn preflight_refresh(
         Inventory::default()
     };
 
+    let usage = UsageEvidence::capture(actions, deps, token).await;
+
     let mut report = PreflightReport::default();
     let mut ok = Vec::new();
     for a in actions {
+        let used = match (&usage, &a.guard) {
+            (Some(usage), Some(guard)) => usage.verdict(guard, deps, token).await,
+            _ => None,
+        };
         if a.destructive && is_brew_autoremove(a) {
             report.refused.push(Refused {
                 action: a.clone(),
@@ -787,6 +935,13 @@ pub async fn preflight_refresh(
                 expect_dangling,
                 ..
             }) => check_launcher(path, expected_target.as_deref(), *expect_dangling),
+            Some(Guard::BrokenLink {
+                path,
+                expected_target,
+            }) => check_broken_link(path, expected_target),
+            Some(Guard::IdlePath { .. } | Guard::UnusedRuntime { .. }) => {
+                used.unwrap_or_else(|| Err("no fresh usage evidence".into()))
+            }
             Some(Guard::PipPackage {
                 site,
                 name,
@@ -1612,6 +1767,103 @@ mod tests {
             config: Arc::new(config),
             delete_mode: DeleteMode::Trash,
         }
+    }
+
+    #[tokio::test]
+    async fn unused_guards_are_rechecked_and_fail_closed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().canonicalize().unwrap();
+        let dir = home.join("scratch");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("f"), "x").unwrap();
+        let link = home.join("link");
+        std::os::unix::fs::symlink(home.join("gone"), &link).unwrap();
+        let action = |path: &Path, guard: Guard| PlannedAction {
+            guard: Some(guard),
+            ..plan(&path_finding("p", path), 0)
+        };
+        let idle = |secs, bundle_id: Option<&str>| {
+            action(
+                &dir,
+                Guard::IdlePath {
+                    path: dir.clone(),
+                    min_idle_secs: secs,
+                    bundle_id: bundle_id.map(str::to_string),
+                },
+            )
+        };
+        let args = usage::lsof_args(usage::current_uid());
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        let finder = usage::spotlight_query("com.apple.finder");
+        let app = usage::spotlight_query("com.x.app");
+        let quiet = || MockCommandRunner::new().on("lsof", &args, "p1\nn/elsewhere\n");
+        let held = format!("p1\nn{}\n", dir.join("f").display());
+        let refusal = |mock: MockCommandRunner, a: PlannedAction| {
+            let home = home.clone();
+            async move {
+                let deps = deps_with(mock, &home, Arc::new(FakeTrash(Mutex::new(Vec::new()))));
+                let (report, _) = preflight_refresh(&[a], &deps, &CancellationToken::new()).await;
+                report.refused.first().map(|r| r.reason.clone())
+            }
+        };
+        assert_eq!(refusal(quiet(), idle(0, None)).await, None);
+        for (mock, a, want) in [
+            (quiet(), idle(3600, None), "changed within"),
+            (MockCommandRunner::new(), idle(0, None), "open files"),
+            (
+                MockCommandRunner::new().on("lsof", &args, &held),
+                idle(0, None),
+                "running process",
+            ),
+            (quiet(), idle(0, Some("com.x.app")), "Spotlight"),
+            (
+                quiet().on("mdfind", &[&finder], "/Finder.app\n").on(
+                    "mdfind",
+                    &[&app],
+                    "/Volumes/x/App.app\n",
+                ),
+                idle(0, Some("com.x.app")),
+                "is installed at",
+            ),
+            (
+                quiet(),
+                action(
+                    &dir,
+                    Guard::UnusedRuntime {
+                        root: dir.clone(),
+                        command: "bun".into(),
+                    },
+                ),
+                "every shell",
+            ),
+            (
+                quiet(),
+                action(
+                    &link,
+                    Guard::BrokenLink {
+                        path: link.clone(),
+                        expected_target: home.join("other"),
+                    },
+                ),
+                "now points to",
+            ),
+        ] {
+            let got = refusal(mock, a).await.unwrap_or_default();
+            assert!(got.contains(want), "{want}: {got}");
+        }
+        let broken = action(
+            &link,
+            Guard::BrokenLink {
+                path: link.clone(),
+                expected_target: home.join("gone"),
+            },
+        );
+        assert_eq!(refusal(quiet(), broken.clone()).await, None);
+        std::fs::write(home.join("gone"), "").unwrap();
+        assert!(refusal(quiet(), broken)
+            .await
+            .unwrap()
+            .contains("exists again"));
     }
 
     #[tokio::test]

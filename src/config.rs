@@ -22,6 +22,10 @@ pub struct Paths {
     pub cache_dir: PathBuf,
     /// Bounded measurements shared only by scanners in this run.
     pub size_cache: crate::size_cache::SizeCache,
+    /// Shell `PATH` probes, run at most once per scan and shared by scanners.
+    pub(crate) shell_probes: std::sync::Arc<
+        tokio::sync::OnceCell<std::sync::Arc<crate::scan::shell_probe::ShellProbes>>,
+    >,
     pub(crate) catalog_cache: Option<std::sync::Arc<CatalogCache>>,
 }
 
@@ -70,6 +74,7 @@ impl Paths {
             config_dir: home.join(".config/macaudit"),
             state_dir: home.join(".local/state/macaudit"),
             cache_dir: home.join("Library/Caches/macaudit"),
+            shell_probes: Default::default(),
             catalog_cache: CatalogCache::new(&budget),
             size_cache: crate::size_cache::SizeCache::with_budget(budget),
             home,
@@ -80,6 +85,7 @@ impl Paths {
     pub fn with_fresh_measurements(&self) -> Self {
         Self {
             size_cache: crate::size_cache::SizeCache::with_budget(self.size_cache.memory_budget()),
+            shell_probes: Default::default(),
             catalog_cache: CatalogCache::new(&self.size_cache.memory_budget()),
             ..self.clone()
         }

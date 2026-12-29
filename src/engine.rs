@@ -1402,6 +1402,23 @@ pub fn finding_storage_bytes(finding: &Finding) -> Result<usize, InventoryError>
                 retained.string(name);
                 retained.path(interpreter);
             }
+            Some(Guard::IdlePath {
+                path, bundle_id, ..
+            }) => {
+                retained.path(path);
+                retained.optional_string(bundle_id.as_ref());
+            }
+            Some(Guard::BrokenLink {
+                path,
+                expected_target,
+            }) => {
+                retained.path(path);
+                retained.path(expected_target);
+            }
+            Some(Guard::UnusedRuntime { root, command }) => {
+                retained.path(root);
+                retained.string(command);
+            }
             None => {}
         }
     }

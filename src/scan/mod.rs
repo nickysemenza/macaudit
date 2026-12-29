@@ -23,11 +23,13 @@ pub mod launchd;
 pub mod ports;
 pub mod runtimes;
 pub mod shell_env;
+pub mod shell_probe;
 pub mod simulator;
 pub mod ssh_keys;
 pub mod system;
 pub mod tcc;
 pub mod time_machine;
+pub mod usage;
 pub mod volume;
 
 use std::path::Path;
