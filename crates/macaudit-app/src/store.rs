@@ -1482,6 +1482,7 @@ impl AuditStore {
                             "Recent build artifacts"
                         }
                     }
+                    FindingKind::CacheDir if is_temp_folder(f) => "Temp folders",
                     FindingKind::CacheDir => "Developer caches",
                     FindingKind::BrewFormula => "Homebrew",
                     FindingKind::DockerObject => "Docker",
@@ -1573,7 +1574,11 @@ impl AuditStore {
         let caches: Vec<&Finding> = fs_all
             .iter()
             .copied()
-            .filter(|f| f.kind == FindingKind::CacheDir && f.severity == Severity::Reclaimable)
+            .filter(|f| {
+                f.kind == FindingKind::CacheDir
+                    && f.severity == Severity::Reclaimable
+                    && !is_temp_folder(f)
+            })
             .collect();
         push_rec(
             "caches",
@@ -1582,6 +1587,21 @@ impl AuditStore {
             ScannerId::Fs,
             caches,
             true,
+        );
+
+        let temp_folders: Vec<&Finding> = fs_all
+            .iter()
+            .copied()
+            .filter(|f| is_temp_folder(f) && f.severity == Severity::Reclaimable)
+            .collect();
+        push_rec(
+            "temp-folders",
+            "Unused temp folders",
+            "Nothing inside changed in the last 24 hours and no process has it open. Review before removing."
+                .into(),
+            ScannerId::Fs,
+            temp_folders,
+            false,
         );
 
         let autoremove: Vec<&Finding> = brew_all
@@ -2563,6 +2583,13 @@ pub fn is_brew_summary_row(f: &Finding) -> bool {
         && f.meta.get("summary_row").and_then(|v| v.as_bool()) == Some(true)
 }
 
+/// Rows from the Disk section's temp-folder pass: leftovers, not caches that
+/// a tool rebuilds.
+pub fn is_temp_folder(f: &Finding) -> bool {
+    f.kind == FindingKind::CacheDir
+        && f.meta.get("group").and_then(|v| v.as_str()) == Some(macaudit::scan::scratch::GROUP)
+}
+
 pub fn is_stale_artifact(f: &Finding) -> bool {
     f.kind == FindingKind::BuildArtifact
         && f.meta.get("stale").and_then(|v| v.as_bool()) == Some(true)
@@ -2692,6 +2719,39 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         panic!("explore search did not complete within 5s");
+    }
+
+    #[test]
+    fn temp_folders_are_not_offered_as_developer_caches() {
+        let row = |name: &str, group: &str| {
+            Finding::new(FindingKind::CacheDir, name, name)
+                .size(10)
+                .severity(Severity::Reclaimable)
+                .meta(serde_json::json!({ "group": group }))
+        };
+        let temp = row("old-run", macaudit::scan::scratch::GROUP);
+        let cache = row("gh", "Caches");
+        let mut store = AuditStore::new(AppOptions {
+            home_override: None,
+            initial_root: None,
+            config_path: None,
+            fake: true,
+            offline: true,
+            rm_mode: false,
+        })
+        .expect("init store");
+        let fs = store.findings.entry(ScannerId::Fs).or_default();
+        for f in [&temp, &cache] {
+            fs.insert(f.id, f.clone());
+        }
+        let recs = store.recommendations();
+        let find = |title: &str| recs.iter().find(|r| r.title == title).unwrap();
+        assert_eq!(find("Developer caches").finding_ids, vec![cache.id]);
+        assert_eq!(find("Unused temp folders").finding_ids, vec![temp.id]);
+        assert!(!find("Unused temp folders").markable);
+        assert!(store
+            .reclaimable_breakdown()
+            .contains(&("Temp folders".to_string(), 10)));
     }
 
     #[test]

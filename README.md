@@ -92,12 +92,19 @@ packages touched, no settings changed. Honest fine print on what a scan
   …). Every `brew` subprocess receives `HOMEBREW_NO_AUTO_UPDATE=1` and
   `HOMEBREW_NO_BOOTSNAP=1`, preventing automatic updates and Bootsnap cache
   writes (`brew autoremove --dry-run` is read-only). Git scans disable
-  optional locks so status does not refresh the index on disk. Shell and
-  Global Tools use inherited process `PATH` and filesystem discovery: no
-  automatic login/interactive shell startup, user rc execution, startup
-  timing, or `npm prefix -g` probes. Explicit npm prefixes remain supported.
+  optional locks so status does not refresh the index on disk. Global
+  Tools uses inherited process `PATH` and filesystem discovery, with no
+  `npm prefix -g` probes. Explicit npm prefixes remain supported.
   Discovered tools are never executed and Python modules are never imported.
   Optional shell-history evidence only reads and aggregates existing files.
+- **Shell and Runtimes scans run your shell startup files.** To see the `PATH`
+  each shell really builds, a scan starts every installed fish, zsh and bash
+  twice: as an interactive login shell (`-ilc`, what a terminal opens) and as
+  a plain command shell (`-c`, what agents and scripts use). Each one prints
+  `PATH` and exits. Probes start from a clean environment, have no terminal,
+  and are killed after 5 seconds. macaudit writes nothing, but anything your
+  startup files do will happen. They can check for
+  `MACAUDIT_SHELL_PROBE=1` to skip slow work.
   The Time Machine
   section only ever queries `tmutil` (`listlocalsnapshots`,
   `destinationinfo`, `isexcluded`) and reads Time Machine's own preferences
@@ -209,8 +216,8 @@ rebuild, so it would re-prompt each time. Because a Finder-launched app inherits
 minimal `PATH`, `MacAudit.app` adopts the user's login-shell `PATH` at startup
 (bounded by a timeout, falling back to standard Homebrew and tool bin
 directories) so `brew`, `docker`, `pnpm`, and version-manager shims resolve.
-CLI/TUI scans continue to use inherited process `PATH` without launching a
-login shell or executing user rc files. Tools are
+CLI/TUI scans find their own helper commands through inherited process
+`PATH`. Tools are
 also discovered from filesystem metadata and explicit prefixes, without
 `npm prefix -g` probes. Mail,
 Messages, Safari and Time Machine data need **Full Disk Access** granted to
@@ -347,7 +354,7 @@ include_apple_python = true      # /Library/Python sites: inventory only, never 
 | Apps | Installed applications, classified System / User / cask-managed / App Store / Unmanaged, with arch (Intel/Rosetta) and code-signing info. |
 | Brew | Installed formulae and casks as an origin-grouped dependency explorer (explicitly installed / installed as dependency / unknown origin / autoremove candidates / casks) built from `brew info --json=v2 --installed` install receipts; `d` flips between *needs* and *needed by*, direct and transitive rows are distinguished, cask `depends_on` and `binary` artifacts are included. Origin comes from Homebrew's `installed_on_request` flag — a leaf is never assumed to be user-requested or unneeded; `brew autoremove --dry-run` provides the confirmed-orphan signal. Commands come from each keg's `bin/`/`sbin/` and each cask's `binary` artifacts; with `shell_history_evidence`, per-command counts and last-used dates are shown as supporting evidence only. A cask whose declared `app` artifact is absent from disk is flagged `app missing` (factual; never auto-removed). Uninstall remedies exist only for packages nothing installed still needs (never `--ignore-dependencies`); outdated packages keep `brew upgrade`. |
 | Global Tools | Every installation by npm, pnpm (hashed `global/v<N>` and legacy `global/<N>` layouts), cargo, pipx, uv, pip (Homebrew, Apple and user site-packages) and bun, keyed by manager + install root + package so two copies stay distinct and stable across scans. Per installation: version (or `unknown`), interpreter/runtime and whether it still exists, exported commands, launchers and their targets, resolution through inherited process PATH, ownership, project evidence, and a classification. Includes one row per command name (inherited-PATH resolution with every candidate and its owner) and a coverage row per manager. |
-| Disk | A bulk-enumeration parallel walk of the selected root (Home by default; Boot Volume or an arbitrary folder explicitly selected). The compact directory arena retains allocation, logical size, unique-file counts and coverage, while bounded largest-file summaries and live folder observations support exploration. Descendant symlinks and mount boundaries are not followed. Shared hardlink allocation has deterministic ownership; APFS shared extents can make actual reclaim smaller. Unreadable, dataless, excluded or resource-limited paths remain explicitly incomplete. The treemap uses scanned totals and residual/Other buckets; separately observed folder files never change its denominator. Build artifacts, packages and known cache findings preserve existing guarded, findings-only remediation. `~/.Trash` is its own Storage category and cleanup row (sized, with a permanent `Empty Trash` command), and regenerable tool caches outside `~/Library/Caches` (`~/.cache/gh`, `~/.cache/codex-runtimes`, `~/.cache/pre-commit`, `~/.bundle/cache`, `~/.xcodegen/cache`, `~/.config/sentry/cache`, `~/.grok/marketplace-cache`) are sized as trashable cache rows. |
+| Disk | A bulk-enumeration parallel walk of the selected root (Home by default; Boot Volume or an arbitrary folder explicitly selected). The compact directory arena retains allocation, logical size, unique-file counts and coverage, while bounded largest-file summaries and live folder observations support exploration. Descendant symlinks and mount boundaries are not followed. Shared hardlink allocation has deterministic ownership; APFS shared extents can make actual reclaim smaller. Unreadable, dataless, excluded or resource-limited paths remain explicitly incomplete. The treemap uses scanned totals and residual/Other buckets; separately observed folder files never change its denominator. Build artifacts, packages and known cache findings preserve existing guarded, findings-only remediation. `~/.Trash` is its own Storage category and cleanup row (sized, with a permanent `Empty Trash` command), and regenerable tool caches outside `~/Library/Caches` (`~/.cache/gh`, `~/.cache/codex-runtimes`, `~/.cache/pre-commit`, `~/.bundle/cache`, `~/.xcodegen/cache`, `~/.config/sentry/cache`, `~/.grok/marketplace-cache`) are sized as trashable cache rows. A Home scan also checks `/private/tmp` and your user temp folder. An entry can go to the Trash only when nothing inside changed for 24 hours, no process has it open, every file is yours, and it holds no Git checkout; larger entries that fail a check are listed with the reason. Data hard-linked from elsewhere is left out of the reclaimable size. |
 | Projects | One row per project (a non-vendored git repo root, or a directory with a project manifest outside any repo; linked worktrees and monorepo packages fold into their repo) with **exclusive / shared / reach / baseline** bytes, a breakdown by resource kind, and the live processes and listening ports whose working directory is inside it. Every entry names the evidence that linked it. Synthetic rows: **Baseline** (ecosystem-wide resources like the default toolchain that would remain with zero projects), **Unattributed** (an orphaned DerivedData entry whose workspace was deleted, a session whose cwd is gone — each with the reason), and **Coverage**. |
 | App Storage | One row per owner — `.app` bundles under `/Applications`, `~/Applications` and `/System/Applications` (helpers fold into their outer bundle, casks into their app), Homebrew formulae, Homebrew itself, and global dev tools — with the same four numbers and a breakdown of every `~/Library/{Application Support,Caches,Containers,Group Containers,Logs,HTTPStorages,WebKit,Preferences,…}`, dotdir, cache and well-known data location (Photos library, Mail, Messages, iCloud Drive, `~/Library/Developer`) linked to it. |
 | Daemons | LaunchAgents/LaunchDaemons, flagging orphaned entries whose binary no longer exists. |
@@ -476,10 +483,10 @@ confirm dialog is rebuilt so it can never reference a stale target.
 - Python `Requires-Dist` markers other than `extra ==` are not evaluated
   (they are listed as unevaluated). Apple and application-bundled Pythons
   are inventory-only.
-- All automatic command resolution uses inherited process PATH, independent
+- Global Tools command resolution uses inherited process PATH, independent
   of shell type. Tools outside that PATH can still be discovered from
-  filesystem metadata or explicit prefixes; no user rc or npm prefix probe
-  is run.
+  filesystem metadata or explicit prefixes; no npm prefix probe is run.
+  Only Shell and Runtimes use the `PATH` each shell builds.
 - Homebrew usage evidence is supporting only: shell history misses
   invocations by agents, scripts and GUI launchers, and macOS APFS does not
   update access times reliably. macaudit deliberately does not treat

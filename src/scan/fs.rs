@@ -459,9 +459,9 @@ impl Scanner for FsScanner {
     }
 
     async fn scan(&self, ctx: ScanCtx) -> anyhow::Result<()> {
-        // Unit tests pass synthetic tempdir homes and must not read the real
-        // `/private/tmp` or Darwin user temp directory.
-        let temp_roots = if cfg!(test) {
+        // A fixture home must not pull in this Mac's real temp folders.
+        let fixture_home = cfg!(test) || std::env::var_os("MACAUDIT_HOME").is_some();
+        let temp_roots = if fixture_home {
             Vec::new()
         } else {
             crate::scan::scratch::default_temp_roots()

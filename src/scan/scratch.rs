@@ -701,7 +701,8 @@ fn eligible_finding(
 
     Finding::new(FindingKind::CacheDir, &key, entry_title(&path))
         .path(path.clone())
-        .size(bytes)
+        // Totals add up `size_bytes`, so it holds only what removal can free.
+        .size(reclaims)
         .last_used(last_changed)
         .severity(Severity::Reclaimable)
         .detail(format!(
@@ -716,6 +717,7 @@ fn eligible_finding(
             "temp_root": root.display().to_string(),
             "complete": true,
             "last_changed": last_changed_str,
+            "total_bytes": bytes,
             "externally_linked_bytes": externally_linked,
             "estimated_reclaim_bytes": reclaims,
         }))
@@ -1200,7 +1202,8 @@ mod tests {
             .find(|f| f.path.as_deref() == Some(entry.as_path()))
             .expect("eligible row");
         let shared_bytes = on_disk_bytes(&std::fs::metadata(&shared).unwrap());
-        let size = row.size_bytes.unwrap();
+        let size = row.meta["total_bytes"].as_u64().unwrap();
+        assert_eq!(row.size_bytes, Some(size - shared_bytes));
         assert_eq!(row.meta["externally_linked_bytes"], shared_bytes);
         assert_eq!(row.remedies[0].reclaims_bytes, Some(size - shared_bytes));
         assert!(row.coverage.as_deref().unwrap().contains("hard-linked"));
@@ -1288,7 +1291,8 @@ mod tests {
             .iter()
             .find(|f| f.path.as_deref() == Some(linked.as_path()))
             .expect("eligible regular file");
-        let bytes = row.size_bytes.unwrap();
+        let bytes = row.meta["total_bytes"].as_u64().unwrap();
+        assert_eq!(row.size_bytes, Some(0));
         assert_eq!(row.meta["externally_linked_bytes"], bytes);
         assert_eq!(row.remedies[0].reclaims_bytes, Some(0));
     }
