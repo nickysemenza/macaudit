@@ -54,7 +54,7 @@ fn build_home() -> (tempfile::TempDir, PathBuf) {
     std::fs::write(
         home.join(".zshrc"),
         format!(
-            "printf executed > '{}'\n",
+            "[ -n \"$MACAUDIT_SHELL_PROBE\" ] || printf executed > '{}'\n",
             home.join("rc-executed").display()
         ),
     )
@@ -296,6 +296,7 @@ fn tools_scan_dry_run_end_to_end() {
         &["scan", "--section", "tools", "--json", "--offline"],
     );
     let first = json_out(&first_output);
+    // Startup files run only inside the disclosed, marked shell probes.
     assert!(!home.join("rc-executed").exists());
     assert!(!home.join("npm-probe-executed").exists());
     let trace = String::from_utf8_lossy(&first_output.stderr);

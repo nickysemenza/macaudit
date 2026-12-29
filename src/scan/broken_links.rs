@@ -76,6 +76,8 @@ pub fn find_broken_links(
 ) -> Vec<Finding> {
     let _materialization = MaterializationGuard::enter().ok();
     let uid = current_uid();
+    let volumes_root =
+        std::fs::canonicalize(volumes_root).unwrap_or_else(|_| volumes_root.to_path_buf());
     let mut findings = Vec::new();
     let mut seen_dirs = Vec::new();
 
@@ -131,7 +133,10 @@ pub fn find_broken_links(
                 continue;
             }
 
-            let unmounted = unmounted_volume(&resolved_target, volumes_root);
+            let Some(missing) = missing_target(&link) else {
+                continue;
+            };
+            let unmounted = unmounted_volume(&missing, &volumes_root);
             let writable = is_removable_by_user(dir, &dir_meta, &link_meta, uid);
 
             findings.push(build_finding(
@@ -219,10 +224,43 @@ fn build_finding(
     finding
 }
 
-/// If `resolved_target` lies under `<volumes_root>/<vol>` and that mount point
-/// does not exist, returns `Some(<vol>)`.
-fn unmounted_volume(resolved_target: &Path, volumes_root: &Path) -> Option<String> {
-    let rest = resolved_target.strip_prefix(volumes_root).ok()?;
+/// The missing path that makes `link` dangle, after following every link on
+/// the way: `tool -> ~/ext/tool` with `~/ext -> /Volumes/Backup` ends on the
+/// volume. `None` when the chain cannot be followed.
+fn missing_target(link: &Path) -> Option<PathBuf> {
+    let mut path = link.to_path_buf();
+    'follow: for _ in 0..40 {
+        let mut at = PathBuf::new();
+        let mut rest = path.components();
+        while let Some(component) = rest.next() {
+            if component == Component::ParentDir {
+                // `at` is link-free here, so its parent is the real parent.
+                at.pop();
+                continue;
+            }
+            at.push(component);
+            match std::fs::symlink_metadata(&at) {
+                Ok(meta) if meta.file_type().is_symlink() => {
+                    let target = std::fs::read_link(&at).ok()?;
+                    at.pop();
+                    path = at.join(target).join(rest.as_path());
+                    continue 'follow;
+                }
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    return Some(at.join(rest.as_path()));
+                }
+                Err(_) => return None,
+            }
+        }
+        return None;
+    }
+    None
+}
+
+/// The volume `missing` is on, when that volume is not mounted.
+fn unmounted_volume(missing: &Path, volumes_root: &Path) -> Option<String> {
+    let rest = missing.strip_prefix(volumes_root).ok()?;
     let Component::Normal(vol) = rest.components().next()? else {
         return None;
     };
@@ -551,6 +589,25 @@ mod tests {
             .remedies
             .iter()
             .any(|r| matches!(r.command, RemedyCommand::Trash { .. })));
+    }
+
+    #[test]
+    fn unmounted_volume_is_found_through_other_links() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bin = tmp.path().join("bin");
+        let volumes = tmp.path().join("Volumes");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(&volumes).unwrap();
+        symlink(volumes.join("Backup/tools"), tmp.path().join("ext")).unwrap();
+        symlink("../ext/cli", bin.join("cli")).unwrap();
+
+        let paths = Paths::from_home(tmp.path());
+        let findings =
+            find_broken_links(&[bin], &paths, &ToolsConfig::default(), &volumes, &|| false);
+
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].meta["unmounted_volume"], "Backup");
+        assert!(findings[0].remedies.is_empty());
     }
 
     #[test]

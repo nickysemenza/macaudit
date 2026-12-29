@@ -329,9 +329,11 @@ pub(crate) fn fish_quote(s: &str) -> String {
 
 /// Fish command that removes every occurrence of `entry` from universal
 /// `fish_user_paths` without touching other entries or editing any config file.
+/// The session's global copy goes first: it hides the universal one, so its
+/// indexes would erase the wrong entries and the loop would never end.
 pub(crate) fn fish_remove_user_path_cmd(entry: &str) -> String {
     format!(
-        "while set -l i (contains -i -- {} $fish_user_paths); set -e -U fish_user_paths[$i]; end",
+        "set -e -g fish_user_paths; while set -l i (contains -i -- {} $fish_user_paths); set -e -U fish_user_paths[$i]; end",
         fish_quote(entry)
     )
 }
@@ -809,7 +811,7 @@ SETUVAR --export fish_user_paths:/opt/homebrew/opt/rustup/bin\\x1e/Users/dev/\\x
         };
         assert_eq!(
             text,
-            r"while set -l i (contains -i -- '/Applications/It\'s Gone\\App.app/Contents/MacOS' $fish_user_paths); set -e -U fish_user_paths[$i]; end"
+            r"set -e -g fish_user_paths; while set -l i (contains -i -- '/Applications/It\'s Gone\\App.app/Contents/MacOS' $fish_user_paths); set -e -U fish_user_paths[$i]; end"
         );
     }
 

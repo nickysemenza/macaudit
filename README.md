@@ -97,8 +97,8 @@ packages touched, no settings changed. Honest fine print on what a scan
   `npm prefix -g` probes. Explicit npm prefixes remain supported.
   Discovered tools are never executed and Python modules are never imported.
   Optional shell-history evidence only reads and aggregates existing files.
-- **Shell and Runtimes scans run your shell startup files.** To see the `PATH`
-  each shell really builds, a scan starts every installed fish, zsh and bash
+- **Every scan runs your shell startup files.** To see the `PATH` each shell
+  really builds, for Shell and Runtimes, a scan starts every installed fish, zsh and bash
   twice: as an interactive login shell (`-ilc`, what a terminal opens) and as
   a plain command shell (`-c`, what agents and scripts use). Each one prints
   `PATH` and exits. Probes start from a clean environment, have no terminal,
@@ -358,7 +358,7 @@ include_apple_python = true      # /Library/Python sites: inventory only, never 
 | Projects | One row per project (a non-vendored git repo root, or a directory with a project manifest outside any repo; linked worktrees and monorepo packages fold into their repo) with **exclusive / shared / reach / baseline** bytes, a breakdown by resource kind, and the live processes and listening ports whose working directory is inside it. Every entry names the evidence that linked it. Synthetic rows: **Baseline** (ecosystem-wide resources like the default toolchain that would remain with zero projects), **Unattributed** (an orphaned DerivedData entry whose workspace was deleted, a session whose cwd is gone — each with the reason), and **Coverage**. |
 | App Storage | One row per owner — `.app` bundles under `/Applications`, `~/Applications` and `/System/Applications` (helpers fold into their outer bundle, casks into their app), Homebrew formulae, Homebrew itself, and global dev tools — with the same four numbers and a breakdown of every `~/Library/{Application Support,Caches,Containers,Group Containers,Logs,HTTPStorages,WebKit,Preferences,…}`, dotdir, cache and well-known data location (Photos library, Mail, Messages, iCloud Drive, `~/Library/Developer`) linked to it. |
 | Daemons | LaunchAgents/LaunchDaemons, flagging orphaned entries whose binary no longer exists. |
-| Shell | Inherited process `$PATH`: duplicates, dead entries, and system directories shadowing Homebrew. No automatic login/interactive shell startup, user rc execution, or startup timing. |
+| Shell | Every `PATH` entry from this process and from each installed fish, zsh and bash (see the safety model for how they are probed): which shells have it, where it is set (Fish universal variables, `/etc/paths`, `/etc/paths.d`), duplicates, missing folders, and system directories shadowing Homebrew. Missing folders listed by macOS or an installer are informational; a missing Fish universal entry gets a command to copy, and macaudit never edits shell configuration. Also broken symlinks in common `bin`, Docker CLI plugin and shell completion folders. Trash removes only the link, and a link to an unmounted drive is review-only. |
 | Runtimes | Language version managers (nvm/fnm/volta/mise/asdf/pyenv/rustup) and their installed toolchain versions. |
 | Docker | Reclaimable space per category (images, containers, volumes, build cache) via `docker system df`, plus active container CPU/RAM samples via one-shot `docker stats`. |
 | Ports | Listening TCP ports with the owning process and PID. |
