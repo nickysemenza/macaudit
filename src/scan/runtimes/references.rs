@@ -26,7 +26,7 @@ use crate::scan::walk::listing::MaterializationGuard;
 use crate::scan::walk::DirTree;
 
 use super::discover::ManagerEnv;
-use super::pins::is_pin_file;
+use super::pins::pin_project;
 use super::policy::shim_manager_for_hit;
 
 /// Directory names virtual environments usually have. The disk walk may keep
@@ -813,8 +813,7 @@ pub(crate) fn project_venv_candidates(projects: &[PathBuf]) -> Vec<PathBuf> {
     while let Some((dir, depth)) = stack.pop() {
         // Kept when the marker cannot be ruled out, so reading it reports why.
         if !matches!(dir.join("pyvenv.cfg").try_exists(), Ok(false)) {
-            out.insert(dir);
-            continue;
+            out.insert(dir.clone());
         }
         if depth == 2 {
             continue;
@@ -1070,6 +1069,7 @@ fn scan_dirs_for_links(
     );
     let mut pin_dirs = pin_dirs.into_inner().unwrap();
     pin_dirs.sort();
+    pin_dirs.dedup();
     (out, pin_dirs, timed_out.load(Ordering::Relaxed))
 }
 
@@ -1107,9 +1107,7 @@ fn scan_one_dir_links(
             break;
         }
         let name_bytes = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()).to_bytes() };
-        if is_pin_file(name_bytes) && pin_dirs.last().map(PathBuf::as_path) != Some(dir) {
-            pin_dirs.push(dir.to_path_buf());
-        }
+        pin_dirs.extend(pin_project(dir, name_bytes));
         let d_type = unsafe { (*entry).d_type };
         if d_type != libc::DT_LNK && d_type != libc::DT_UNKNOWN {
             continue;
@@ -1198,9 +1196,7 @@ fn direct_walk_home_links_and_venvs(
             if name_bytes == b"." || name_bytes == b".." {
                 continue;
             }
-            if is_pin_file(name_bytes) && pin_dirs.last() != Some(&dir) {
-                pin_dirs.push(dir.clone());
-            }
+            pin_dirs.extend(pin_project(&dir, name_bytes));
             let name_os = OsString::from_vec(name_bytes.to_vec());
             let name_str = name_os.to_string_lossy();
             let child_path = dir.join(&name_os);

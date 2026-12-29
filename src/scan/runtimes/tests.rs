@@ -1795,6 +1795,65 @@ async fn pins_in_hidden_or_deeply_nested_projects_keep_a_runtime() {
 }
 
 #[tokio::test]
+async fn every_exact_pin_counts_in_a_hidden_project() {
+    let mise = "[tools]\nnode = \"20.1.0\"\n";
+    for (manager, copy, file, text) in [
+        ("nvm", NVM_COPY, ".NVMRC", "20.1.0"),
+        (
+            "nvm",
+            NVM_COPY,
+            "package.json",
+            r#"{"volta":{"node":"20.1.0"}}"#,
+        ),
+        ("nvm", NVM_COPY, ".config/mise/config.toml", mise),
+        ("nvm", NVM_COPY, ".config/mise/conf.d/node.toml", mise),
+        ("nvm", NVM_COPY, ".config/mise.toml", mise),
+        ("nvm", NVM_COPY, ".mise/config.toml", mise),
+        (
+            "mise",
+            ".local/share/mise/installs/bun/1.1.20",
+            "package.json",
+            r#"{"packageManager":"bun@1.1.20"}"#,
+        ),
+    ] {
+        let kept = kept_after(manager, |home| {
+            let command = if manager == "mise" {
+                "bin/bun"
+            } else {
+                "bin/node"
+            };
+            mk_exe(&home.join(copy).join(command));
+            let pin = home.join(".worktrees/app").join(file);
+            std::fs::create_dir_all(pin.parent().unwrap()).unwrap();
+            std::fs::write(&pin, text).unwrap();
+            if file == ".NVMRC" && !pin.with_file_name(".nvmrc").exists() {
+                // A case-sensitive disk, where nvm ignores this name too.
+                std::fs::rename(&pin, pin.with_file_name(".nvmrc")).unwrap();
+            }
+        })
+        .await;
+        assert!(
+            kept.as_ref()
+                .is_some_and(|k| k.contains("pinned by project app")),
+            "{file}: {kept:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_unreadable_package_file_in_a_hidden_project_keeps_node() {
+    let kept = kept_after("nvm", |home| {
+        mk_exe(&home.join(NVM_COPY).join("bin/node"));
+        let file = home.join(".worktrees/app/package.json");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, "{}").unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o000)).unwrap();
+    })
+    .await;
+    assert!(kept.is_some_and(|k| k.contains("could not read")));
+}
+
+#[tokio::test]
 async fn a_long_volta_extends_chain_keeps_a_runtime() {
     let kept = kept_after("volta", |home| {
         mk_exe(&home.join(".volta/tools/image/node/20.1.0/bin/node"));
@@ -1817,24 +1876,32 @@ async fn a_long_volta_extends_chain_keeps_a_runtime() {
 
 #[tokio::test]
 async fn a_rust_toolchain_path_pin_keeps_that_toolchain() {
-    let kept = kept_after("rustup", |home| {
-        let toolchain = home.join(".rustup/toolchains/1.90.0-aarch64-apple-darwin");
-        mk_exe(&toolchain.join("bin/rustc"));
-        std::fs::write(
-            home.join(".rustup/settings.toml"),
-            "default_toolchain = \"stable-aarch64-apple-darwin\"\n",
-        )
-        .unwrap();
-        let app = home.join("code/app");
-        std::fs::create_dir_all(&app).unwrap();
-        std::fs::write(
-            app.join("rust-toolchain.toml"),
-            format!("[toolchain]\npath = \"{}\"\n", toolchain.display()),
-        )
-        .unwrap();
-    })
-    .await;
-    assert!(kept.is_some_and(|k| k.contains("pinned by project app")));
+    for (file, comment) in [
+        ("rust-toolchain.toml", ""),
+        ("rust-toolchain", "# Pinned for reproducible builds\n"),
+    ] {
+        let kept = kept_after("rustup", |home| {
+            let toolchain = home.join(".rustup/toolchains/1.90.0-aarch64-apple-darwin");
+            mk_exe(&toolchain.join("bin/rustc"));
+            std::fs::write(
+                home.join(".rustup/settings.toml"),
+                "default_toolchain = \"stable-aarch64-apple-darwin\"\n",
+            )
+            .unwrap();
+            let app = home.join("code/app");
+            std::fs::create_dir_all(&app).unwrap();
+            std::fs::write(
+                app.join(file),
+                format!("{comment}[toolchain]\npath = \"{}\"\n", toolchain.display()),
+            )
+            .unwrap();
+        })
+        .await;
+        assert!(
+            kept.is_some_and(|k| k.contains("pinned by project app")),
+            "{file}"
+        );
+    }
 }
 
 #[tokio::test]

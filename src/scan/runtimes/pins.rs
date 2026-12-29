@@ -268,7 +268,7 @@ fn build_pins(
             break;
         }
         if collect_version_files(dir, &mut extra, &mut incomplete)
-            | collect_volta_pin(dir, &mut extra, &mut incomplete)
+            | collect_exact_package_pin(dir, &mut extra, &mut incomplete)
         {
             checked_projects.insert(dir.clone());
         }
@@ -620,40 +620,85 @@ fn collect_direct_pins(
     found_any
 }
 
-/// Only a `package.json` that names Volta. Returns `true` if there was one.
-fn collect_volta_pin(
+/// Only a `package.json` that picks an exact Node or Bun: through Volta, or
+/// `packageManager`. Returns `true` if there was one, or it was unreadable.
+fn collect_exact_package_pin(
     project: &Path,
     out: &mut Vec<ExtraPin>,
     incomplete: &mut Vec<(Option<String>, String)>,
 ) -> bool {
     let pkg_json = project.join("package.json");
     match read_optional_file(&pkg_json) {
-        Ok(Some(text)) if text.contains("\"volta\"") => {
-            parse_package_json_pins(project, &pkg_json, &text, 0, out, incomplete);
+        Ok(Some(text)) => {
+            let exact = text.contains("\"volta\"")
+                || (text.contains("\"packageManager\"") && text.contains("bun"));
+            if exact {
+                parse_package_json_pins(project, &pkg_json, &text, 0, out, incomplete);
+            }
+            exact
+        }
+        Ok(None) => false,
+        Err(err) => {
+            incomplete.push((Some("node".into()), err.clone()));
+            incomplete.push((Some("bun".into()), err));
             true
         }
-        _ => false,
     }
 }
 
-/// File names that make a folder worth reading for pins.
-pub(crate) fn is_pin_file(name: &[u8]) -> bool {
-    matches!(
-        name,
-        b".nvmrc"
-            | b".node-version"
-            | b".python-version"
-            | b".ruby-version"
-            | b".bun-version"
-            | b".tool-versions"
-            | b".mise.toml"
-            | b"mise.toml"
-            | b".mise.local.toml"
-            | b"mise.local.toml"
-            | b"rust-toolchain"
-            | b"rust-toolchain.toml"
-            | b"package.json"
-    )
+/// mise configuration a project may have, relative to it.
+const MISE_FILES: &[&str] = &[
+    ".mise.toml",
+    "mise.toml",
+    ".mise.local.toml",
+    "mise.local.toml",
+    ".config/mise.toml",
+    ".config/mise.local.toml",
+    ".config/mise/config.toml",
+    ".config/mise/config.local.toml",
+    ".mise/config.toml",
+    ".mise/config.local.toml",
+    "mise/config.toml",
+    "mise/config.local.toml",
+];
+const MISE_CONF_DIR: &str = ".config/mise/conf.d";
+
+/// The project that file `name` in `dir` pins a version for, if it is a pin
+/// file. Names match in any case, as they do on most Mac disks.
+pub(crate) fn pin_project(dir: &Path, name: &[u8]) -> Option<PathBuf> {
+    const NAMES: &[&str] = &[
+        ".nvmrc",
+        ".node-version",
+        ".python-version",
+        ".ruby-version",
+        ".bun-version",
+        ".tool-versions",
+        "rust-toolchain",
+        "rust-toolchain.toml",
+        "package.json",
+    ];
+    let is = |want: &str| name.eq_ignore_ascii_case(want.as_bytes());
+    if NAMES.iter().any(|want| is(want)) {
+        return Some(dir.to_path_buf());
+    }
+    if !name.to_ascii_lowercase().ends_with(b".toml") {
+        return None;
+    }
+    // Longest first, so `.config/mise.toml` belongs to `.config`'s parent.
+    let mut files: Vec<&Path> = MISE_FILES.iter().map(Path::new).collect();
+    files.sort_by_key(|f| std::cmp::Reverse(f.components().count()));
+    for file in files {
+        let (parent, file_name) = (file.parent()?, file.file_name()?.to_str()?);
+        if is(file_name) && dir.ends_with(parent) {
+            return dir
+                .ancestors()
+                .nth(parent.components().count())
+                .map(Path::to_path_buf);
+        }
+    }
+    dir.ends_with(MISE_CONF_DIR)
+        .then(|| dir.ancestors().nth(3).map(Path::to_path_buf))
+        .flatten()
 }
 
 /// Every pin file except `package.json`.
@@ -717,17 +762,12 @@ fn collect_version_files(
     }
 
     // mise.toml variants
-    for rel in [
-        ".mise.toml",
-        "mise.toml",
-        ".mise.local.toml",
-        "mise.local.toml",
-        ".config/mise.toml",
-        ".config/mise.local.toml",
-        ".config/mise/config.toml",
-        ".config/mise/config.local.toml",
-    ] {
-        if parse_mise_toml_file(&project.join(rel), project, out, incomplete) {
+    let conf_dir = util::list_dir(&project.join(MISE_CONF_DIR));
+    let conf_files = conf_dir
+        .into_iter()
+        .filter(|p| p.extension().is_some_and(|ext| ext == "toml"));
+    for path in MISE_FILES.iter().map(|f| project.join(f)).chain(conf_files) {
+        if parse_mise_toml_file(&path, project, out, incomplete) {
             found_any = true;
         }
     }
@@ -739,7 +779,11 @@ fn collect_version_files(
             Ok(Some(text)) => {
                 found_any = true;
                 let trimmed = text.trim();
-                if file == "rust-toolchain.toml" || trimmed.starts_with('[') {
+                // Like rustup: a lone line is a channel, anything longer TOML.
+                if file == "rust-toolchain.toml"
+                    || trimmed.starts_with('[')
+                    || trimmed.lines().count() > 1
+                {
                     match toml::from_str::<toml::Value>(&text) {
                         Ok(val) => {
                             if let Some(ch) = val
