@@ -1952,3 +1952,607 @@ fn toolchain_names_may_hold_any_characters() {
     ));
     rust_spec_matches("nightly-123456789é", "nightly-123456789é1");
 }
+
+#[derive(Clone, Copy)]
+struct SampleCopy {
+    manager: &'static str,
+    runtime: &'static str,
+    raw_tool: &'static str,
+    command: &'static str,
+    version: &'static str,
+    copy_rel: &'static str,
+    exe_rel: &'static str,
+}
+
+struct PinSample {
+    label: &'static str,
+    file_name: &'static str,
+    copy: SampleCopy,
+    valid: &'static str,
+    malformed: &'static str,
+}
+
+const SAMPLE_NODE: SampleCopy = SampleCopy {
+    manager: "nvm",
+    runtime: "node",
+    raw_tool: "node",
+    command: "node",
+    version: "v20.1.0",
+    copy_rel: ".nvm/versions/node/v20.1.0",
+    exe_rel: "bin/node",
+};
+const SAMPLE_PYTHON: SampleCopy = SampleCopy {
+    manager: "pyenv",
+    runtime: "python",
+    raw_tool: "python",
+    command: "python3",
+    version: "3.12.2",
+    copy_rel: ".pyenv/versions/3.12.2",
+    exe_rel: "bin/python3",
+};
+const SAMPLE_RUBY: SampleCopy = SampleCopy {
+    manager: "asdf",
+    runtime: "ruby",
+    raw_tool: "ruby",
+    command: "ruby",
+    version: "3.3.4",
+    copy_rel: ".asdf/installs/ruby/3.3.4",
+    exe_rel: "bin/ruby",
+};
+const SAMPLE_BUN: SampleCopy = SampleCopy {
+    manager: "mise",
+    runtime: "bun",
+    raw_tool: "bun",
+    command: "bun",
+    version: "1.1.20",
+    copy_rel: ".local/share/mise/installs/bun/1.1.20",
+    exe_rel: "bin/bun",
+};
+const SAMPLE_GO: SampleCopy = SampleCopy {
+    manager: "mise",
+    runtime: "go",
+    raw_tool: "go",
+    command: "go",
+    version: "1.23.4",
+    copy_rel: ".local/share/mise/installs/go/1.23.4",
+    exe_rel: "bin/go",
+};
+const SAMPLE_JAVA: SampleCopy = SampleCopy {
+    manager: "mise",
+    runtime: "java",
+    raw_tool: "java",
+    command: "java",
+    version: "21.0.2",
+    copy_rel: ".local/share/mise/installs/java/21.0.2",
+    exe_rel: "bin/java",
+};
+const SAMPLE_RUST: SampleCopy = SampleCopy {
+    manager: "rustup",
+    runtime: "rust",
+    raw_tool: "rustc",
+    command: "rustc",
+    version: "1.90.0-aarch64-apple-darwin",
+    copy_rel: ".rustup/toolchains/1.90.0-aarch64-apple-darwin",
+    exe_rel: "bin/rustc",
+};
+
+fn setup_sample_copy(home: &Path, copy: SampleCopy) -> MockCommandRunner {
+    let root = home.join(copy.copy_rel);
+    let exe = root.join(copy.exe_rel);
+    mk_exe(&exe);
+    let mut mock = ok_lsof_mock();
+    if copy.manager == "mise" {
+        let spec = format!("{}@{}", copy.raw_tool, copy.version);
+        mock = mock.on("mise", &["where", &spec], &format!("{}\n", root.display()));
+    } else if copy.manager == "rustup" {
+        mk_exe(&home.join(".rustup/toolchains/stable-aarch64-apple-darwin/bin/rustc"));
+        std::fs::write(
+            home.join(".rustup/settings.toml"),
+            "default_toolchain = \"stable-aarch64-apple-darwin\"\n",
+        )
+        .unwrap();
+        mock = mock
+            .on(
+                "rustup",
+                &["toolchain", "list"],
+                &format!(
+                    "stable-aarch64-apple-darwin (active, default)\n{}\n",
+                    copy.version
+                ),
+            )
+            .on(
+                "rustup",
+                &["which", "rustc", "--toolchain", copy.version],
+                &format!("{}\n", exe.display()),
+            );
+    }
+    mock
+}
+
+/// Scan `home` through the production `DirTree` + `ScanBus` path and return
+/// why `copy` was kept, or `None` when removal was offered.
+async fn kept_with_bus(home: &Path, copy: SampleCopy, mock: MockCommandRunner) -> Option<String> {
+    let res = crate::scan::walk::walk(
+        home,
+        crate::scan::walk::WalkOptions::default(),
+        &crate::scan::walk::NoVisitor,
+        None,
+        &|| false,
+    );
+    let tree = Arc::new(crate::scan::walk::DirTree::from_result(
+        home.to_path_buf(),
+        res,
+        std::time::Instant::now(),
+    ));
+    let bus = bus_with_tree(tree);
+    let (tx, mut rx) = tokio::sync::mpsc::channel(256);
+    let mut cfg = Config::default();
+    cfg.tools.homebrew_prefix = Some(home.join("homebrew").display().to_string());
+    let paths = Paths::from_home(home);
+    paths
+        .shell_probes
+        .set(Arc::new(complete_empty_probes(home)))
+        .unwrap();
+    let ctx = ScanCtx {
+        tx,
+        token: tokio_util::sync::CancellationToken::new(),
+        gen: 1,
+        config: Arc::new(cfg),
+        paths: Arc::new(paths),
+        runner: Arc::new(mock),
+        current: ScannerId::Runtimes,
+        repo_tx: None,
+        repo_rx: None,
+        fs_discovery_only: false,
+    };
+    RuntimesScanner::with_bus(bus).scan(ctx).await.unwrap();
+    let rows = drain(&mut rx).await;
+    let row = rows
+        .iter()
+        .find(|f| {
+            f.meta_str("manager") == Some(copy.manager)
+                && f.meta_str("runtime") == Some(copy.runtime)
+                && f.meta_str("version") == Some(copy.version)
+        })
+        .unwrap_or_else(|| {
+            panic!(
+                "missing {} {} {} in {rows:?}",
+                copy.manager, copy.runtime, copy.version
+            )
+        });
+    assert_eq!(
+        row.remedies.is_empty(),
+        row.meta_str("kept_because").is_some()
+    );
+    row.meta_str("kept_because").map(str::to_string)
+}
+
+#[tokio::test]
+async fn every_pin_source_keeps_runtime_across_all_paths_and_errors() {
+    use super::pins::PIN_SOURCES;
+
+    const MISE_VALID: &str = "[tools]\nnode = \"20.1.0\"\n";
+    const MISE_BAD: &str = "[tools\nnode = ";
+    const SAMPLES: &[PinSample] = &[
+        PinSample {
+            label: ".nvmrc",
+            file_name: ".nvmrc",
+            copy: SAMPLE_NODE,
+            valid: "20.1.0\n",
+            malformed: "bad=value\n",
+        },
+        PinSample {
+            label: ".node-version",
+            file_name: ".node-version",
+            copy: SAMPLE_NODE,
+            valid: "20.1.0\n",
+            malformed: "20.1.0 unexpected\n",
+        },
+        PinSample {
+            label: ".python-version",
+            file_name: ".python-version",
+            copy: SAMPLE_PYTHON,
+            valid: "3.12.2\n",
+            malformed: "# comment only\n",
+        },
+        PinSample {
+            label: ".python-versions",
+            file_name: ".python-versions",
+            copy: SAMPLE_PYTHON,
+            valid: "3.11.9\n3.12.2\n",
+            malformed: "   \n",
+        },
+        PinSample {
+            label: ".ruby-version",
+            file_name: ".ruby-version",
+            copy: SAMPLE_RUBY,
+            valid: "3.3.4\n",
+            malformed: "",
+        },
+        PinSample {
+            label: ".bun-version",
+            file_name: ".bun-version",
+            copy: SAMPLE_BUN,
+            valid: "1.1.20\n",
+            malformed: "1.1.20 extra\n",
+        },
+        PinSample {
+            label: ".go-version",
+            file_name: ".go-version",
+            copy: SAMPLE_GO,
+            valid: "1.23.4\n",
+            malformed: "",
+        },
+        PinSample {
+            label: ".java-version",
+            file_name: ".java-version",
+            copy: SAMPLE_JAVA,
+            valid: "21.0.2\n",
+            malformed: "21 extra\n",
+        },
+        PinSample {
+            label: ".tool-versions",
+            file_name: ".tool-versions",
+            copy: SAMPLE_NODE,
+            valid: "nodejs 20.1.0\n",
+            malformed: "nodejs\n",
+        },
+        PinSample {
+            label: "mise.toml",
+            file_name: "mise.toml",
+            copy: SAMPLE_NODE,
+            valid: MISE_VALID,
+            malformed: MISE_BAD,
+        },
+        PinSample {
+            label: ".mise.toml",
+            file_name: ".mise.toml",
+            copy: SAMPLE_NODE,
+            valid: MISE_VALID,
+            malformed: "tools = \"not-a-table\"\n",
+        },
+        PinSample {
+            label: "mise.*.toml",
+            file_name: "mise.dev.toml",
+            copy: SAMPLE_NODE,
+            valid: MISE_VALID,
+            malformed: MISE_BAD,
+        },
+        PinSample {
+            label: ".mise.*.toml",
+            file_name: ".mise.local.toml",
+            copy: SAMPLE_NODE,
+            valid: MISE_VALID,
+            malformed: MISE_BAD,
+        },
+        PinSample {
+            label: ".config/mise.toml",
+            file_name: "mise.toml",
+            copy: SAMPLE_NODE,
+            valid: MISE_VALID,
+            malformed: MISE_BAD,
+        },
+        PinSample {
+            label: ".config/mise.*.toml",
+            file_name: "mise.staging.toml",
+            copy: SAMPLE_NODE,
+            valid: MISE_VALID,
+            malformed: MISE_BAD,
+        },
+        PinSample {
+            label: ".config/mise/config.toml",
+            file_name: "config.toml",
+            copy: SAMPLE_NODE,
+            valid: MISE_VALID,
+            malformed: MISE_BAD,
+        },
+        PinSample {
+            label: ".config/mise/config.*.toml",
+            file_name: "config.local.toml",
+            copy: SAMPLE_NODE,
+            valid: MISE_VALID,
+            malformed: MISE_BAD,
+        },
+        PinSample {
+            label: ".config/mise/conf.d/*.toml",
+            file_name: "node.toml",
+            copy: SAMPLE_NODE,
+            valid: MISE_VALID,
+            malformed: MISE_BAD,
+        },
+        PinSample {
+            label: ".mise/config.toml",
+            file_name: "config.toml",
+            copy: SAMPLE_NODE,
+            valid: MISE_VALID,
+            malformed: MISE_BAD,
+        },
+        PinSample {
+            label: ".mise/config.*.toml",
+            file_name: "config.prod.toml",
+            copy: SAMPLE_NODE,
+            valid: MISE_VALID,
+            malformed: MISE_BAD,
+        },
+        PinSample {
+            label: ".mise/conf.d/*.toml",
+            file_name: "node.toml",
+            copy: SAMPLE_NODE,
+            valid: MISE_VALID,
+            malformed: MISE_BAD,
+        },
+        PinSample {
+            label: "mise/config.toml",
+            file_name: "config.toml",
+            copy: SAMPLE_NODE,
+            valid: MISE_VALID,
+            malformed: MISE_BAD,
+        },
+        PinSample {
+            label: "mise/config.*.toml",
+            file_name: "config.local.toml",
+            copy: SAMPLE_NODE,
+            valid: MISE_VALID,
+            malformed: MISE_BAD,
+        },
+        PinSample {
+            label: "mise/conf.d/*.toml",
+            file_name: "node.toml",
+            copy: SAMPLE_NODE,
+            valid: MISE_VALID,
+            malformed: MISE_BAD,
+        },
+        PinSample {
+            label: "rust-toolchain",
+            file_name: "rust-toolchain",
+            copy: SAMPLE_RUST,
+            valid: "1.90.0\n",
+            malformed: "bad toolchain spec\n",
+        },
+        PinSample {
+            label: "rust-toolchain.toml",
+            file_name: "rust-toolchain.toml",
+            copy: SAMPLE_RUST,
+            valid: "[toolchain]\nchannel = \"1.90\"\n",
+            malformed: "[toolchain]\nprofile = \"minimal\"\n",
+        },
+        PinSample {
+            label: "package.json",
+            file_name: "package.json",
+            copy: SAMPLE_NODE,
+            valid: r#"{"volta":{"node":"20.1.0"}}"#,
+            malformed: "{broken",
+        },
+    ];
+
+    // Fail immediately if any table entry lacks a sample or any sample is orphaned.
+    for source in PIN_SOURCES {
+        let sample = SAMPLES
+            .iter()
+            .find(|s| s.label == source.label)
+            .unwrap_or_else(|| panic!("PIN_SOURCES entry `{}` has no test sample", source.label));
+        assert!(
+            source.pattern.matches(sample.file_name.as_bytes()),
+            "sample `{}` does not match PIN_SOURCES entry `{}`",
+            sample.file_name,
+            source.label
+        );
+    }
+    assert_eq!(
+        SAMPLES.len(),
+        PIN_SOURCES.len(),
+        "SAMPLES must cover every PIN_SOURCES entry 1-to-1"
+    );
+
+    // Baseline: without any pin file, each sample copy is removable.
+    for copy in [
+        SAMPLE_NODE,
+        SAMPLE_PYTHON,
+        SAMPLE_RUBY,
+        SAMPLE_BUN,
+        SAMPLE_GO,
+        SAMPLE_JAVA,
+        SAMPLE_RUST,
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().canonicalize().unwrap();
+        let mock = setup_sample_copy(&home, copy);
+        assert_eq!(
+            kept_with_bus(&home, copy, mock).await,
+            None,
+            "baseline {} {} should be removable without a pin",
+            copy.manager,
+            copy.version
+        );
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum Variant {
+        Valid,
+        Unreadable,
+        Malformed,
+    }
+
+    let write_variant =
+        |project_dir: &Path, subdir: &[&str], sample: &PinSample, variant: Variant| -> PathBuf {
+            let mut dir = project_dir.to_path_buf();
+            for comp in subdir {
+                dir.push(comp);
+            }
+            std::fs::create_dir_all(&dir).unwrap();
+            let file = dir.join(sample.file_name);
+            match variant {
+                Variant::Valid => std::fs::write(&file, sample.valid).unwrap(),
+                Variant::Malformed => std::fs::write(&file, sample.malformed).unwrap(),
+                Variant::Unreadable => {
+                    std::fs::write(&file, sample.valid).unwrap();
+                    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o000))
+                        .unwrap();
+                }
+            }
+            file
+        };
+
+    for source in PIN_SOURCES {
+        let sample = SAMPLES.iter().find(|s| s.label == source.label).unwrap();
+        for variant in [Variant::Valid, Variant::Unreadable, Variant::Malformed] {
+            // Situations 1-3: searched project, hidden folder, deeper than max_depth (6).
+            for (situation, rel_project) in [
+                ("searched", "code/app"),
+                ("hidden", ".worktrees/app"),
+                ("deep", "code/a/b/c/d/e/f/g/h"),
+            ] {
+                let tmp = tempfile::tempdir().unwrap();
+                let home = tmp.path().canonicalize().unwrap();
+                let mock = setup_sample_copy(&home, sample.copy);
+                let file = write_variant(&home.join(rel_project), source.subdir, sample, variant);
+                let kept = kept_with_bus(&home, sample.copy, mock).await;
+                if matches!(variant, Variant::Unreadable) {
+                    let _ = std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644));
+                }
+                assert!(
+                    kept.is_some(),
+                    "{} ({variant:?}, {situation}) must keep {} {}",
+                    source.label,
+                    sample.copy.manager,
+                    sample.copy.version
+                );
+            }
+
+            // Situation 4: cleanup recheck (passes before file is added, refuses after).
+            let tmp = tempfile::tempdir().unwrap();
+            let home = tmp.path().canonicalize().unwrap();
+            let proj = home.join("code/app");
+            std::fs::create_dir_all(&proj).unwrap();
+            let mock_before = setup_sample_copy(&home, sample.copy);
+            let target = super::RuntimeGuardTarget {
+                root: home.join(sample.copy.copy_rel),
+                command: sample.copy.command.into(),
+                manager: Some(sample.copy.manager.into()),
+                runtime: Some(sample.copy.runtime.into()),
+                raw_tool: Some(sample.copy.raw_tool.into()),
+                version: Some(sample.copy.version.into()),
+                aliases: Vec::new(),
+                checked_projects: vec![proj.clone()],
+            };
+            let probes = complete_empty_probes(&home);
+            let paths = Paths::from_home(&home);
+            let mut cfg = Config::default();
+            cfg.tools.homebrew_prefix = Some(home.join("homebrew").display().to_string());
+            let env = super::discover::ManagerEnv::default();
+            let token = tokio_util::sync::CancellationToken::new();
+            let in_use = usage::InUse::default();
+
+            let before = super::still_unused_with_env(
+                &target,
+                Ok(&in_use),
+                &probes,
+                &paths,
+                &cfg.tools,
+                &mock_before,
+                &token,
+                &env,
+            )
+            .await;
+            assert!(
+                before.is_ok(),
+                "{} ({variant:?}, cleanup baseline) should allow removal before pin: {before:?}",
+                source.label
+            );
+
+            let file = write_variant(&proj, source.subdir, sample, variant);
+            let mock_after = setup_sample_copy(&home, sample.copy);
+            let after = super::still_unused_with_env(
+                &target,
+                Ok(&in_use),
+                &probes,
+                &paths,
+                &cfg.tools,
+                &mock_after,
+                &token,
+                &env,
+            )
+            .await;
+            if matches!(variant, Variant::Unreadable) {
+                let _ = std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644));
+            }
+            assert!(
+                after.is_err(),
+                "{} ({variant:?}, cleanup) must refuse removal after pin is present",
+                source.label
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn package_json_ranges_only_count_in_searched_projects_while_corepack_and_globals_always_count(
+) {
+    // `engines` and `devEngines` count in searched projects, not in hidden or deep folders.
+    for pkg in [
+        r#"{"engines":{"node":"20.x"}}"#,
+        r#"{"devEngines":{"runtime":{"name":"node","version":"20.x"}}}"#,
+    ] {
+        for (rel, expect_kept) in [
+            ("code/app", true),
+            (".worktrees/app", false),
+            ("code/a/b/c/d/e/f/g/h", false),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let home = tmp.path().canonicalize().unwrap();
+            let mock = setup_sample_copy(&home, SAMPLE_NODE);
+            let proj = home.join(rel);
+            std::fs::create_dir_all(&proj).unwrap();
+            std::fs::write(proj.join("package.json"), pkg).unwrap();
+            let kept = kept_with_bus(&home, SAMPLE_NODE, mock).await;
+            assert_eq!(kept.is_some(), expect_kept, "{pkg} in {rel}: got {kept:?}");
+        }
+    }
+
+    // Corepack `packageManager` with integrity hash keeps mise-managed pnpm everywhere.
+    let pnpm_copy = SampleCopy {
+        manager: "mise",
+        runtime: "pnpm",
+        raw_tool: "pnpm",
+        command: "pnpm",
+        version: "10.30.0",
+        copy_rel: ".local/share/mise/installs/pnpm/10.30.0",
+        exe_rel: "bin/pnpm",
+    };
+    for rel in ["code/app", ".worktrees/app", "code/a/b/c/d/e/f/g/h"] {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().canonicalize().unwrap();
+        let mock = setup_sample_copy(&home, pnpm_copy);
+        let proj = home.join(rel);
+        std::fs::create_dir_all(&proj).unwrap();
+        std::fs::write(
+            proj.join("package.json"),
+            r#"{"packageManager":"pnpm@10.30.0+sha512.abcdef"}"#,
+        )
+        .unwrap();
+        let kept = kept_with_bus(&home, pnpm_copy, mock).await;
+        assert!(kept.is_some(), "packageManager pnpm in {rel}: {kept:?}");
+    }
+
+    // Global defaults: `uv python pin --global` (~/.config/uv/.python-version)
+    // and mise global config.override.toml / conf.d/*.toml.
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().canonicalize().unwrap();
+    let mock = setup_sample_copy(&home, SAMPLE_PYTHON);
+    std::fs::create_dir_all(home.join(".config/uv")).unwrap();
+    std::fs::write(home.join(".config/uv/.python-version"), "3.12.2\n").unwrap();
+    let kept = kept_with_bus(&home, SAMPLE_PYTHON, mock).await;
+    assert!(kept.is_some(), "uv global .python-version must keep python");
+
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().canonicalize().unwrap();
+    let mock = setup_sample_copy(&home, SAMPLE_NODE);
+    std::fs::create_dir_all(home.join(".config/mise")).unwrap();
+    std::fs::write(
+        home.join(".config/mise/config.override.toml"),
+        "[tools]\nnode = \"20.1.0\"\n",
+    )
+    .unwrap();
+    let kept = kept_with_bus(&home, SAMPLE_NODE, mock).await;
+    assert!(kept.is_some(), "mise config.override.toml must keep node");
+}

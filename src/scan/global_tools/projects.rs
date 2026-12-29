@@ -76,11 +76,6 @@ pub struct ProjectIndex {
     refs: BTreeMap<String, Vec<ProjectRef>>,
     /// Lowercased tokens seen in CI workflows, per project.
     ci_tokens: Vec<(PathBuf, PathBuf, BTreeSet<String>)>,
-    /// Every project directory visited during indexing (even if it yielded no
-    /// package references, e.g. a dependency-free `package.json` with `.nvmrc`).
-    scanned_dirs: BTreeSet<PathBuf>,
-    /// Directories that could not be listed during `index_roots`.
-    unreadable_dirs: Vec<PathBuf>,
     pub coverage: ProjectCoverage,
 }
 
@@ -118,6 +113,7 @@ impl ProjectIndex {
     /// Version-pin references (`tool_versions`, `version_file`,
     /// `package_manager`, `bootstrap_pin`) for any of `names`, excluding CI
     /// token greps and ordinary package dependencies.
+    #[cfg(test)]
     pub(crate) fn version_pins(&self, names: &[&str]) -> Vec<ProjectRef> {
         const PIN_KINDS: &[&str] = &[
             "tool_versions",
@@ -134,23 +130,6 @@ impl ProjectIndex {
         out.sort_by(|a, b| (&a.project, &a.source, &a.tool).cmp(&(&b.project, &b.source, &b.tool)));
         out.dedup();
         out
-    }
-
-    /// Distinct project directories that contributed references or were
-    /// scanned during indexing.
-    pub(crate) fn project_dirs(&self) -> Vec<PathBuf> {
-        let mut dirs: BTreeSet<PathBuf> = self
-            .refs
-            .values()
-            .flatten()
-            .map(|r| r.project.clone())
-            .collect();
-        dirs.extend(self.scanned_dirs.iter().cloned());
-        dirs.into_iter().collect()
-    }
-
-    pub(crate) fn unreadable_dirs(&self) -> &[PathBuf] {
-        &self.unreadable_dirs
     }
 
     fn push(&mut self, r: ProjectRef) {
@@ -618,7 +597,6 @@ pub fn index_roots(roots: &[PathBuf], max_depth: usize, budget: Duration) -> Pro
         }
         if is_project(&dir) {
             idx.coverage.scanned += 1;
-            idx.scanned_dirs.insert(dir.clone());
             index_package_json(&mut idx, &dir);
             index_lockfiles(&mut idx, &dir);
             index_python(&mut idx, &dir);
@@ -635,10 +613,7 @@ pub fn index_roots(roots: &[PathBuf], max_depth: usize, budget: Duration) -> Pro
                 v.sort();
                 v
             }
-            Err(_) => {
-                idx.unreadable_dirs.push(dir.clone());
-                continue;
-            }
+            Err(_) => continue,
         };
         for e in entries {
             let n = file_name(&e);
@@ -649,39 +624,6 @@ pub fn index_roots(roots: &[PathBuf], max_depth: usize, budget: Duration) -> Pro
                 Ok(m) if m.is_dir() => stack.push((e, depth + 1)),
                 _ => {}
             }
-        }
-    }
-    idx.coverage.elapsed_ms = start.elapsed().as_millis() as u64;
-    idx
-}
-
-/// Index version-pin files from already-discovered candidate directories
-/// (such as those swept from an in-memory `DirTree`) without re-walking disk.
-pub(crate) fn index_candidate_dirs(
-    dirs: impl IntoIterator<Item = PathBuf>,
-    budget: Duration,
-) -> ProjectIndex {
-    let start = Instant::now();
-    let mut idx = ProjectIndex::default();
-    for dir in dirs {
-        if start.elapsed() > budget || idx.coverage.scanned >= MAX_PROJECTS {
-            idx.coverage.truncated = true;
-            break;
-        }
-        if is_project(&dir)
-            || dir.join("rust-toolchain").exists()
-            || dir.join("rust-toolchain.toml").exists()
-            || dir.join(".nvmrc").exists()
-            || dir.join(".ruby-version").exists()
-            || dir.join(".bun-version").exists()
-            || dir.join("mise.local.toml").exists()
-            || dir.join(".mise.local.toml").exists()
-        {
-            idx.coverage.scanned += 1;
-            idx.scanned_dirs.insert(dir.clone());
-            index_package_json(&mut idx, &dir);
-            index_version_files(&mut idx, &dir);
-            index_bootstrap_scripts(&mut idx, &dir);
         }
     }
     idx.coverage.elapsed_ms = start.elapsed().as_millis() as u64;
