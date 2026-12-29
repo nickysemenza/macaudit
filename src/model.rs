@@ -170,6 +170,9 @@ pub enum FindingKind {
     /// A synthetic Baseline/Unattributed/Coverage row for the App Storage
     /// axis.
     AppStorageBucket,
+    /// An unattributed App Storage path that looks like leftover data from an
+    /// uninstalled app (or a large name-only unattributed folder for review).
+    OrphanedAppData,
     BrewFormula,
     BrewCask,
     /// One installation of a globally installed developer tool (npm/pnpm/
@@ -228,7 +231,9 @@ impl FindingKind {
             FindingKind::DiskCategory => ScannerId::Fs,
             FindingKind::App => ScannerId::Apps,
             FindingKind::Project | FindingKind::ProjectBucket => ScannerId::Projects,
-            FindingKind::AppOwner | FindingKind::AppStorageBucket => ScannerId::AppStorage,
+            FindingKind::AppOwner
+            | FindingKind::AppStorageBucket
+            | FindingKind::OrphanedAppData => ScannerId::AppStorage,
             FindingKind::BrewFormula | FindingKind::BrewCask => ScannerId::Brew,
             FindingKind::GlobalTool
             | FindingKind::CommandResolution
@@ -266,6 +271,7 @@ impl FindingKind {
         FindingKind::AppOwner,
         FindingKind::ProjectBucket,
         FindingKind::AppStorageBucket,
+        FindingKind::OrphanedAppData,
         FindingKind::BrewFormula,
         FindingKind::BrewCask,
         FindingKind::GlobalTool,
@@ -311,6 +317,7 @@ impl FindingKind {
             FindingKind::AppOwner => "app_owner",
             FindingKind::ProjectBucket => "project_bucket",
             FindingKind::AppStorageBucket => "app_storage_bucket",
+            FindingKind::OrphanedAppData => "orphaned_app_data",
             FindingKind::BrewFormula => "brew_formula",
             FindingKind::BrewCask => "brew_cask",
             FindingKind::GlobalTool => "global_tool",
