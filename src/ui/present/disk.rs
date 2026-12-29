@@ -8,8 +8,37 @@ use super::*;
 fn detail(_: &Finding, m: &mut MetaView<'_>, _ctx: &DetailCtx) -> Vec<Field> {
     let mut out = Vec::new();
     m.skip("group");
+    m.skip("context");
+    m.skip("summary_row");
     out.extend(kv_str(m, "artifact", "Artifact"));
     out.extend(kv_str(m, "category", "Category"));
+    out.extend(kv_str(m, "temp_root", "Temp root"));
+    out.extend(kv_str(m, "last_changed", "Last changed"));
+    out.extend(kv_str(m, "kept_because", "Kept because"));
+    if let Some(b) = m.bytes("total_bytes") {
+        out.push(kv("Total size", b));
+    }
+    out.extend(kv_u64(m, "entry_count", "Items"));
+    out.extend(kv_u64(m, "eligible_count", "Eligible"));
+    if let Some(b) = m.bytes("eligible_bytes") {
+        out.push(kv("Eligible size", b));
+    }
+    out.extend(kv_u64(m, "review_count", "Review only"));
+    if let Some(b) = m.bytes("review_bytes") {
+        out.push(kv("Review size", b));
+    }
+    if let Some(check) = m.str("in_use_check") {
+        out.push(kv("Open-file check", check));
+    }
+    if let Some(ext) = m.u64("externally_linked_bytes") {
+        if ext > 0 {
+            out.push(kv_styled(
+                "Hard-linked outside",
+                fmt::bytes(ext),
+                ratatui::style::Color::Yellow,
+            ));
+        }
+    }
     let roots = m.list("roots").unwrap_or_default();
     if roots.len() > 1 {
         let formatted: Vec<String> = roots
@@ -57,6 +86,8 @@ fn detail(_: &Finding, m: &mut MetaView<'_>, _ctx: &DetailCtx) -> Vec<Field> {
         if let Some(r) = m.u64("estimated_reclaim_bytes") {
             out.push(kv("Reclaim (at most)", fmt::bytes(r)));
         }
+    } else if let Some(r) = m.u64("estimated_reclaim_bytes") {
+        out.push(kv("Reclaim (at most)", fmt::bytes(r)));
     }
     out
 }
