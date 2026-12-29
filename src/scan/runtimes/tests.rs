@@ -146,7 +146,7 @@ async fn mise_aliases_yield_one_version_with_aliases_meta() {
         [Remedy {
             command: RemedyCommand::Shell { program, args },
             destructive: true,
-            guard: Some(Guard::UnusedRuntime { root, command }),
+            guard: Some(Guard::UnusedRuntime { root, command, .. }),
             ..
         }] if program == "mise"
             && args == &["uninstall", "bun@1.5.0"]
@@ -221,7 +221,7 @@ async fn standalone_bun_unpicked_gets_guarded_trash_on_file_only_and_separate_bu
         [Remedy {
             command: RemedyCommand::Trash { path },
             destructive: true,
-            guard: Some(Guard::UnusedRuntime { root, command }),
+            guard: Some(Guard::UnusedRuntime { root, command, .. }),
             ..
         }] if path == &bun_bin && root == &bun_bin && command == "bun"
     ));
@@ -236,7 +236,7 @@ async fn standalone_bun_unpicked_gets_guarded_trash_on_file_only_and_separate_bu
         [Remedy {
             command: RemedyCommand::Trash { path },
             destructive: true,
-            guard: Some(Guard::UnusedRuntime { root, command }),
+            guard: Some(Guard::UnusedRuntime { root, command, .. }),
             ..
         }] if path == &bunx_bin && root == &bunx_bin && command == "bunx"
     ));
@@ -334,7 +334,8 @@ async fn bun_bin_symlinks_to_mise_shims_are_not_standalone_bun() {
 #[tokio::test]
 async fn incomplete_probe_and_failed_lsof_each_block_removal() {
     let tmp = tempfile::tempdir().unwrap();
-    mk_version_dir(tmp.path(), ".nvm/versions/node/v20.5.0");
+    let v = mk_version_dir(tmp.path(), ".nvm/versions/node/v20.5.0");
+    mk_exe(&v.join("bin/node"));
 
     // 1. Incomplete probe blocks removal even when lsof succeeds.
     let incomplete_probes = ShellProbes {
@@ -394,9 +395,10 @@ async fn open_process_holding_root_blocks_removal() {
 #[tokio::test]
 async fn exact_and_partial_pins_block_removal() {
     let tmp = tempfile::tempdir().unwrap();
-    mk_version_dir(tmp.path(), ".nvm/versions/node/v18.16.0");
-    mk_version_dir(tmp.path(), ".nvm/versions/node/v20.5.0");
-    mk_version_dir(tmp.path(), ".nvm/versions/node/v22.4.1");
+    for ver in ["v18.16.0", "v20.5.0", "v22.4.1"] {
+        let d = mk_version_dir(tmp.path(), &format!(".nvm/versions/node/{ver}"));
+        mk_exe(&d.join("bin/node"));
+    }
 
     let proj_a = tmp.path().join("code/app-a");
     std::fs::create_dir_all(&proj_a).unwrap();
@@ -458,8 +460,10 @@ async fn shim_resolved_command_marks_every_version_of_that_manager_picked() {
     std::fs::create_dir_all(&shims).unwrap();
     symlink(&mise_bin, shims.join("node")).unwrap();
 
-    mk_version_dir(tmp.path(), ".local/share/mise/installs/node/20.5.0");
-    mk_version_dir(tmp.path(), ".local/share/mise/installs/node/22.1.0");
+    let m20 = mk_version_dir(tmp.path(), ".local/share/mise/installs/node/20.5.0");
+    mk_exe(&m20.join("bin/node"));
+    let m22 = mk_version_dir(tmp.path(), ".local/share/mise/installs/node/22.1.0");
+    mk_exe(&m22.join("bin/node"));
 
     let probes = ShellProbes {
         probes: vec![probe("fish", ProbeMode::Terminal, vec![shims])],
@@ -596,13 +600,17 @@ async fn homebrew_and_uv_pythons_are_discovered_and_homebrew_is_inventory_only()
 #[tokio::test]
 async fn rustup_pinned_and_overridden_toolchains_are_not_reclaimable() {
     let tmp = tempfile::tempdir().unwrap();
-    mk_version_dir(tmp.path(), ".rustup/toolchains/stable-aarch64-apple-darwin");
-    mk_version_dir(tmp.path(), ".rustup/toolchains/1.90.0-aarch64-apple-darwin");
-    mk_version_dir(
+    let tc_stable = mk_version_dir(tmp.path(), ".rustup/toolchains/stable-aarch64-apple-darwin");
+    mk_exe(&tc_stable.join("bin/rustc"));
+    let tc_190 = mk_version_dir(tmp.path(), ".rustup/toolchains/1.90.0-aarch64-apple-darwin");
+    mk_exe(&tc_190.join("bin/rustc"));
+    let tc_nightly = mk_version_dir(
         tmp.path(),
         ".rustup/toolchains/nightly-2025-11-01-aarch64-apple-darwin",
     );
+    mk_exe(&tc_nightly.join("bin/rustc"));
     let stale_dir = mk_version_dir(tmp.path(), ".rustup/toolchains/1.75.0-aarch64-apple-darwin");
+    mk_exe(&stale_dir.join("bin/rustc"));
 
     // Directory override in ~/.rustup/settings.toml pins `nightly` (matching dated nightly).
     std::fs::write(
@@ -671,7 +679,7 @@ async fn rustup_pinned_and_overridden_toolchains_are_not_reclaimable() {
         [Remedy {
             command: RemedyCommand::Shell { program, args },
             destructive: true,
-            guard: Some(Guard::UnusedRuntime { root, command }),
+            guard: Some(Guard::UnusedRuntime { root, command, .. }),
             ..
         }] if program == "rustup"
             && args == &["toolchain", "uninstall", "1.75.0-aarch64-apple-darwin"]
@@ -706,9 +714,12 @@ async fn rustup_pinned_and_overridden_toolchains_are_not_reclaimable() {
 #[tokio::test]
 async fn asdf_volta_and_pyenv_shims_block_removal() {
     let tmp = tempfile::tempdir().unwrap();
-    mk_version_dir(tmp.path(), ".asdf/installs/ruby/3.3.0");
-    mk_version_dir(tmp.path(), ".volta/tools/image/node/20.11.0");
-    mk_version_dir(tmp.path(), ".pyenv/versions/3.12.2");
+    let rb = mk_version_dir(tmp.path(), ".asdf/installs/ruby/3.3.0");
+    mk_exe(&rb.join("bin/ruby"));
+    let vn = mk_version_dir(tmp.path(), ".volta/tools/image/node/20.11.0");
+    mk_exe(&vn.join("bin/node"));
+    let py = mk_version_dir(tmp.path(), ".pyenv/versions/3.12.2");
+    mk_exe(&py.join("bin/python3"));
 
     let asdf_shims = tmp.path().join(".asdf/shims");
     let volta_bin = tmp.path().join(".volta/bin");
@@ -773,4 +784,957 @@ fn pin_and_rust_channel_matching_are_fail_closed() {
         "nightly-2025-11-01"
     ));
     assert!(!rust_spec_matches("1.75.0-aarch64-apple-darwin", "stable"));
+}
+
+#[tokio::test]
+async fn finding1_rejects_unrelated_dir_and_keeps_symlinked_versions_root_review_only() {
+    let tmp = tempfile::tempdir().unwrap();
+
+    // 1. Symlinked ~/.nvm/versions/node pointing to an unrelated folder with Documents/tax.csv.
+    let unrelated = tmp.path().join("unrelated");
+    std::fs::create_dir_all(unrelated.join("Documents")).unwrap();
+    std::fs::write(unrelated.join("Documents/tax.csv"), "a,b\n1,2\n").unwrap();
+    std::fs::create_dir_all(tmp.path().join(".nvm/versions")).unwrap();
+    symlink(&unrelated, tmp.path().join(".nvm/versions/node")).unwrap();
+
+    // 2. Real directory under ~/.pyenv/versions with an arbitrary name and no python binary.
+    let fake_py = tmp.path().join(".pyenv/versions/notes");
+    std::fs::create_dir_all(&fake_py).unwrap();
+    std::fs::write(fake_py.join("todo.txt"), "buy milk\n").unwrap();
+
+    // 3. Legitimately relocated ~/.fnm/node-versions symlink containing a real Node install.
+    let external_fnm = tmp.path().join("external-fnm/v20.11.0");
+    mk_exe(&external_fnm.join("installation/bin/node"));
+    std::fs::create_dir_all(tmp.path().join(".fnm")).unwrap();
+    symlink(
+        tmp.path().join("external-fnm"),
+        tmp.path().join(".fnm/node-versions"),
+    )
+    .unwrap();
+
+    let (ctx, mut rx) = ctx_with(&tmp, ok_lsof_mock(), complete_empty_probes(tmp.path()));
+    RuntimesScanner::default().scan(ctx).await.unwrap();
+    let findings = drain(&mut rx).await;
+
+    assert!(
+        !findings
+            .iter()
+            .any(|f| f.meta_str("version") == Some("Documents")),
+        "unrelated Documents dir must not be accepted as a runtime: {findings:?}"
+    );
+    assert!(
+        !findings
+            .iter()
+            .any(|f| f.meta_str("version") == Some("notes")),
+        "non-install pyenv notes dir must not be accepted as a runtime: {findings:?}"
+    );
+    let fnm = findings
+        .iter()
+        .find(|f| f.meta_str("manager") == Some("fnm") && f.meta_str("version") == Some("v20.11.0"))
+        .expect("relocated real fnm install should still be listed as review-only");
+    assert_eq!(fnm.severity, Severity::Info);
+    assert!(
+        fnm.remedies.is_empty(),
+        "relocated versions root must be review-only: {fnm:?}"
+    );
+    assert!(
+        fnm.meta_str("kept_because").is_some(),
+        "relocated versions root must explain why it is kept"
+    );
+}
+
+fn mock_shell_probes(
+    mut mock: MockCommandRunner,
+    home: &Path,
+    path_dir: &Path,
+) -> MockCommandRunner {
+    for (name, program) in crate::scan::shell_probe::installed_shells() {
+        for mode in [ProbeMode::Terminal, ProbeMode::Command] {
+            let args = crate::scan::shell_probe::probe_args(home, name, &program, mode);
+            let args_ref: Vec<&str> = args.iter().map(String::as_str).collect();
+            mock = mock.on(
+                "/usr/bin/env",
+                &args_ref,
+                &format!("\n__MACAUDIT_PATH__{}\n", path_dir.display()),
+            );
+        }
+    }
+    mock
+}
+
+struct NoopTrash;
+impl crate::remedy::TrashOps for NoopTrash {
+    fn trash(&self, _path: &Path) -> anyhow::Result<()> {
+        panic!("tests must not execute real Trash operations")
+    }
+}
+
+struct NoopClipboard;
+impl crate::remedy::ClipboardOps for NoopClipboard {
+    fn copy(&self, _text: &str) -> anyhow::Result<()> {
+        Ok(())
+    }
+}
+
+fn test_exec_deps(home: &Path, mock: MockCommandRunner) -> crate::cleanup::ExecDeps {
+    let mut cfg = Config::default();
+    cfg.tools.homebrew_prefix = Some(home.join("homebrew").display().to_string());
+    crate::cleanup::ExecDeps {
+        runner: Arc::new(mock),
+        trash: Arc::new(NoopTrash),
+        clipboard: Arc::new(NoopClipboard),
+        paths: Arc::new(Paths::from_home(home)),
+        config: Arc::new(cfg),
+        delete_mode: crate::config::DeleteMode::Rm,
+    }
+}
+
+fn bus_with_tree(tree: Arc<crate::scan::walk::DirTree>) -> Arc<crate::attribution::bus::ScanBus> {
+    let bus = crate::attribution::bus::ScanBus::new();
+    let tok = tokio_util::sync::CancellationToken::new();
+    bus.begin(1, &[(ScannerId::Fs, tok)]);
+    bus.observe(&ScanEvent::DirTree {
+        scanner: ScannerId::Fs,
+        gen: 1,
+        tree,
+    });
+    bus.observe(&ScanEvent::Finished {
+        scanner: ScannerId::Fs,
+        gen: 1,
+        duration: std::time::Duration::ZERO,
+    });
+    bus
+}
+
+#[tokio::test]
+async fn finding3_still_unused_catches_new_nvm_default_and_bun_globals() {
+    let tmp = tempfile::tempdir().unwrap();
+    let node_dir = mk_version_dir(tmp.path(), ".nvm/versions/node/v20.5.0");
+    mk_exe(&node_dir.join("bin/node"));
+    let bun_bin = tmp.path().join(".bun/bin/bun");
+    mk_exe(&bun_bin);
+
+    let (ctx, mut rx) = ctx_with(&tmp, ok_lsof_mock(), complete_empty_probes(tmp.path()));
+    RuntimesScanner::default().scan(ctx).await.unwrap();
+    let findings = drain(&mut rx).await;
+
+    let nvm_f = findings
+        .iter()
+        .find(|f| f.meta_str("manager") == Some("nvm"))
+        .expect("expected nvm finding");
+    let bun_f = findings
+        .iter()
+        .find(|f| {
+            f.meta_str("manager") == Some("standalone") && f.meta_str("command") == Some("bun")
+        })
+        .expect("expected bun finding");
+    assert_eq!(nvm_f.remedies.len(), 1);
+    assert_eq!(bun_f.remedies.len(), 1);
+
+    // After scan: establish new nvm default and add a global Bun package.
+    std::fs::create_dir_all(tmp.path().join(".nvm/alias")).unwrap();
+    std::fs::write(tmp.path().join(".nvm/alias/default"), "v20.5.0\n").unwrap();
+    std::fs::create_dir_all(tmp.path().join(".bun/install/global")).unwrap();
+    std::fs::write(
+        tmp.path().join(".bun/install/global/package.json"),
+        r#"{"dependencies": {"biome": "^1.0.0"}}"#,
+    )
+    .unwrap();
+
+    let empty_bin = tmp.path().join("empty-bin");
+    std::fs::create_dir_all(&empty_bin).unwrap();
+    let mock = mock_shell_probes(ok_lsof_mock(), tmp.path(), &empty_bin);
+
+    let engine = crate::remedy::RemedyEngine::new(crate::config::DeleteMode::Rm);
+    let actions = engine.plan(&[
+        (nvm_f.id, nvm_f.remedies[0].clone()),
+        (bun_f.id, bun_f.remedies[0].clone()),
+    ]);
+    let deps = test_exec_deps(tmp.path(), mock);
+    let (report, _) = crate::cleanup::preflight_refresh(
+        &actions,
+        &deps,
+        &tokio_util::sync::CancellationToken::new(),
+    )
+    .await;
+
+    assert!(
+        report.ok.is_empty(),
+        "neither newly-defaulted nvm nor newly-depended bun may be approved: {report:?}"
+    );
+    assert_eq!(report.refused.len(), 2);
+}
+
+#[tokio::test]
+async fn finding4_cleanup_refuses_mise_and_rustup_when_manager_points_elsewhere() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mise_node = mk_version_dir(tmp.path(), ".local/share/mise/installs/node/20.5.0");
+    mk_exe(&mise_node.join("bin/node"));
+    let rust_tc = mk_version_dir(tmp.path(), ".rustup/toolchains/1.75.0-aarch64-apple-darwin");
+    mk_exe(&rust_tc.join("bin/rustc"));
+    let stable_tc = mk_version_dir(tmp.path(), ".rustup/toolchains/stable-aarch64-apple-darwin");
+    mk_exe(&stable_tc.join("bin/rustc"));
+    std::fs::write(
+        tmp.path().join(".rustup/settings.toml"),
+        "default_toolchain = \"stable-aarch64-apple-darwin\"\n",
+    )
+    .unwrap();
+
+    let scan_mock = ok_lsof_mock().on(
+        "rustup",
+        &["toolchain", "list"],
+        "stable-aarch64-apple-darwin (active, default)\n1.75.0-aarch64-apple-darwin\n",
+    );
+    let (ctx, mut rx) = ctx_with(&tmp, scan_mock, complete_empty_probes(tmp.path()));
+    RuntimesScanner::default().scan(ctx).await.unwrap();
+    let findings = drain(&mut rx).await;
+
+    let mise_f = findings
+        .iter()
+        .find(|f| f.meta_str("manager") == Some("mise"))
+        .expect("expected mise finding");
+    let rust_f = findings
+        .iter()
+        .find(|f| f.meta_str("version") == Some("1.75.0-aarch64-apple-darwin"))
+        .expect("expected rustup finding");
+    assert_eq!(mise_f.remedies.len(), 1);
+    assert_eq!(rust_f.remedies.len(), 1);
+
+    // At cleanup, mise where and rustup which report DIFFERENT roots.
+    let other_mise = tmp.path().join("other-mise/installs/node/20.5.0");
+    mk_exe(&other_mise.join("bin/node"));
+    let other_rust = tmp
+        .path()
+        .join("other-rustup/toolchains/1.75.0-aarch64-apple-darwin/bin/rustc");
+    mk_exe(&other_rust);
+
+    let empty_bin = tmp.path().join("empty-bin");
+    std::fs::create_dir_all(&empty_bin).unwrap();
+    let mock = mock_shell_probes(
+        ok_lsof_mock()
+            .on(
+                "mise",
+                &["where", "node@20.5.0"],
+                &format!("{}\n", other_mise.display()),
+            )
+            .on(
+                "rustup",
+                &["toolchain", "list"],
+                "stable-aarch64-apple-darwin (active, default)\n1.75.0-aarch64-apple-darwin\n",
+            )
+            .on(
+                "rustup",
+                &[
+                    "which",
+                    "rustc",
+                    "--toolchain",
+                    "1.75.0-aarch64-apple-darwin",
+                ],
+                &format!("{}\n", other_rust.display()),
+            ),
+        tmp.path(),
+        &empty_bin,
+    );
+
+    let engine = crate::remedy::RemedyEngine::new(crate::config::DeleteMode::Rm);
+    let actions = engine.plan(&[
+        (mise_f.id, mise_f.remedies[0].clone()),
+        (rust_f.id, rust_f.remedies[0].clone()),
+    ]);
+    let deps = test_exec_deps(tmp.path(), mock);
+    let (report, _) = crate::cleanup::preflight_refresh(
+        &actions,
+        &deps,
+        &tokio_util::sync::CancellationToken::new(),
+    )
+    .await;
+
+    assert!(
+        report.ok.is_empty(),
+        "mise/rustup resolving to another root must be refused: {report:?}"
+    );
+    assert_eq!(report.refused.len(), 2);
+}
+
+#[tokio::test]
+async fn finding5_direct_pins_asdf_multi_volta_defaults_and_rustup_active() {
+    let tmp = tempfile::tempdir().unwrap();
+    // 1. nvm 20.1.0 pinned by .nvmrc in a project with a dependency-free package.json.
+    mk_exe(&tmp.path().join(".nvm/versions/node/v20.1.0/bin/node"));
+    let proj_nvm = tmp.path().join("code/empty-pkg");
+    std::fs::create_dir_all(&proj_nvm).unwrap();
+    std::fs::write(proj_nvm.join("package.json"), "{}\n").unwrap();
+    std::fs::write(proj_nvm.join(".nvmrc"), "20.1.0\n").unwrap();
+
+    // 2. asdf 16.0.0 as second version in .tool-versions `nodejs 22.0.0 16.0.0`.
+    mk_exe(&tmp.path().join(".asdf/installs/nodejs/16.0.0/bin/node"));
+    let proj_asdf = tmp.path().join("code/multi-asdf");
+    std::fs::create_dir_all(&proj_asdf).unwrap();
+    std::fs::write(proj_asdf.join(".tool-versions"), "nodejs 22.0.0 16.0.0\n").unwrap();
+
+    // 3. Volta 18.1.0 selected in tools/user/platform.json without volta shim on PATH,
+    //    plus Volta 20.11.0 pinned in package.json `volta.node`.
+    mk_exe(&tmp.path().join(".volta/tools/image/node/18.1.0/bin/node"));
+    mk_exe(&tmp.path().join(".volta/tools/image/node/20.11.0/bin/node"));
+    std::fs::create_dir_all(tmp.path().join(".volta/tools/user")).unwrap();
+    std::fs::write(
+        tmp.path().join(".volta/tools/user/platform.json"),
+        r#"{"node":{"runtime":"18.1.0","npm":"9.0.0"}}"#,
+    )
+    .unwrap();
+    let proj_volta = tmp.path().join("code/volta-app");
+    std::fs::create_dir_all(&proj_volta).unwrap();
+    std::fs::write(
+        proj_volta.join("package.json"),
+        r#"{"volta":{"node":"20.11.0"}}"#,
+    )
+    .unwrap();
+
+    // 4. Rustup nightly reported as `(active)` while stable is `(default)`.
+    mk_exe(
+        &tmp.path()
+            .join(".rustup/toolchains/stable-aarch64-apple-darwin/bin/rustc"),
+    );
+    mk_exe(
+        &tmp.path()
+            .join(".rustup/toolchains/nightly-aarch64-apple-darwin/bin/rustc"),
+    );
+    std::fs::write(
+        tmp.path().join(".rustup/settings.toml"),
+        "default_toolchain = \"stable-aarch64-apple-darwin\"\n",
+    )
+    .unwrap();
+
+    // 5. .ruby-version, .bun-version, package.json engines.
+    mk_exe(&tmp.path().join(".asdf/installs/ruby/3.3.4/bin/ruby"));
+    mk_exe(
+        &tmp.path()
+            .join(".local/share/mise/installs/bun/1.2.3/bin/bun"),
+    );
+    let proj_misc = tmp.path().join("code/misc");
+    std::fs::create_dir_all(&proj_misc).unwrap();
+    std::fs::write(proj_misc.join(".ruby-version"), "3.3.4\n").unwrap();
+    std::fs::write(proj_misc.join(".bun-version"), "1.2.3\n").unwrap();
+
+    let mock = ok_lsof_mock().on(
+        "rustup",
+        &["toolchain", "list"],
+        "stable-aarch64-apple-darwin (default)\nnightly-aarch64-apple-darwin (active)\n",
+    );
+    let (ctx, mut rx) = ctx_with(&tmp, mock, complete_empty_probes(tmp.path()));
+    RuntimesScanner::default().scan(ctx).await.unwrap();
+    let findings = drain(&mut rx).await;
+
+    for (mgr, ver) in [
+        ("nvm", "v20.1.0"),
+        ("asdf", "16.0.0"),
+        ("volta", "18.1.0"),
+        ("volta", "20.11.0"),
+        ("rustup", "nightly-aarch64-apple-darwin"),
+        ("asdf", "3.3.4"),
+        ("mise", "1.2.3"),
+    ] {
+        let f = findings
+            .iter()
+            .find(|f| f.meta_str("manager") == Some(mgr) && f.meta_str("version") == Some(ver))
+            .unwrap_or_else(|| panic!("missing {mgr} {ver} in {findings:?}"));
+        assert!(
+            f.remedies.is_empty(),
+            "{mgr} {ver} must be protected, not offered for removal: {f:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn finding6_excluded_home_folder_blocks_removal_while_library_does_not() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().canonicalize().unwrap();
+    let uv_py = home.join(".local/share/uv/python/cpython-3.11.9-macos-aarch64-none");
+    mk_exe(&uv_py.join("bin/python3"));
+
+    // Create an excluded project under Home holding a venv pointing to uv Python 3.11.
+    let secret = home.join("code/secret");
+    std::fs::create_dir_all(secret.join(".venv")).unwrap();
+    std::fs::write(
+        secret.join(".venv/pyvenv.cfg"),
+        format!("home = {}/bin\n", uv_py.display()),
+    )
+    .unwrap();
+
+    // Walk Home excluding `~/code/secret`.
+    let res = crate::scan::walk::walk(
+        &home,
+        crate::scan::walk::WalkOptions {
+            excludes: vec![secret.clone()],
+            ..Default::default()
+        },
+        &crate::scan::walk::NoVisitor,
+        None,
+        &|| false,
+    );
+    let tree = Arc::new(crate::scan::walk::DirTree::from_result(
+        home.clone(),
+        res,
+        std::time::Instant::now(),
+    ));
+    let bus = bus_with_tree(tree);
+
+    let (tx, mut rx) = tokio::sync::mpsc::channel(256);
+    let mut config = Config::default();
+    config.tools.homebrew_prefix = Some(home.join("homebrew").display().to_string());
+    let paths = Paths::from_home(&home);
+    paths
+        .shell_probes
+        .set(Arc::new(complete_empty_probes(&home)))
+        .unwrap();
+    let ctx = ScanCtx {
+        tx,
+        token: tokio_util::sync::CancellationToken::new(),
+        gen: 1,
+        config: Arc::new(config),
+        paths: Arc::new(paths),
+        runner: Arc::new(ok_lsof_mock()),
+        current: ScannerId::Runtimes,
+        repo_tx: None,
+        repo_rx: None,
+        fs_discovery_only: false,
+    };
+    RuntimesScanner::with_bus(bus).scan(ctx).await.unwrap();
+    let findings = drain(&mut rx).await;
+
+    let py = findings
+        .iter()
+        .find(|f| f.meta_str("manager") == Some("uv"))
+        .expect("expected uv python finding");
+    assert!(
+        py.remedies.is_empty(),
+        "excluded folder under Home must withhold removal: {py:?}"
+    );
+    assert!(
+        py.meta_str("kept_because").unwrap_or("").contains("secret")
+            || py
+                .meta_str("kept_because")
+                .unwrap_or("")
+                .contains("excluded"),
+        "reason should name the excluded folder or count: {:?}",
+        py.meta_str("kept_because")
+    );
+}
+
+#[tokio::test]
+async fn finding7_arbitrary_home_symlink_and_binary_non_ascii_plist_keep_runtime() {
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tmp.path().join("café-home");
+    std::fs::create_dir_all(&base).unwrap();
+    let home = base.canonicalize().unwrap();
+
+    // 1. Link ~/dev/node24 into an fnm installation (outside PATH / .local/bin / fnm/aliases).
+    let fnm_node = home.join(".fnm/node-versions/v24.0.0/installation/bin/node");
+    mk_exe(&fnm_node);
+    std::fs::create_dir_all(home.join("dev")).unwrap();
+    symlink(&fnm_node, home.join("dev/node24")).unwrap();
+
+    // 2. Binary plist with non-ASCII path referencing an nvm node installation.
+    let nvm_node = home.join(".nvm/versions/node/v22.5.0/bin/node");
+    mk_exe(&nvm_node);
+    let agents = home.join("Library/LaunchAgents");
+    std::fs::create_dir_all(&agents).unwrap();
+    let mut dict = plist::Dictionary::new();
+    dict.insert("Label".into(), plist::Value::String("com.test.node".into()));
+    dict.insert(
+        "ProgramArguments".into(),
+        plist::Value::Array(vec![
+            plist::Value::String(nvm_node.to_string_lossy().into_owned()),
+            plist::Value::String("server.js".into()),
+        ]),
+    );
+    plist::Value::Dictionary(dict)
+        .to_file_binary(agents.join("com.test.node.plist"))
+        .unwrap();
+
+    let (tx, mut rx) = tokio::sync::mpsc::channel(256);
+    let mut config = Config::default();
+    config.tools.homebrew_prefix = Some(home.join("homebrew").display().to_string());
+    let paths = Paths::from_home(&home);
+    paths
+        .shell_probes
+        .set(Arc::new(complete_empty_probes(&home)))
+        .unwrap();
+    let ctx = ScanCtx {
+        tx,
+        token: tokio_util::sync::CancellationToken::new(),
+        gen: 1,
+        config: Arc::new(config),
+        paths: Arc::new(paths),
+        runner: Arc::new(ok_lsof_mock()),
+        current: ScannerId::Runtimes,
+        repo_tx: None,
+        repo_rx: None,
+        fs_discovery_only: false,
+    };
+    RuntimesScanner::default().scan(ctx).await.unwrap();
+    let findings = drain(&mut rx).await;
+
+    let fnm = findings
+        .iter()
+        .find(|f| f.meta_str("manager") == Some("fnm"))
+        .expect("expected fnm finding");
+    assert!(
+        fnm.remedies.is_empty(),
+        "~/dev/node24 link into fnm must keep it: {fnm:?}"
+    );
+    let nvm = findings
+        .iter()
+        .find(|f| f.meta_str("manager") == Some("nvm"))
+        .expect("expected nvm finding");
+    assert!(
+        nvm.remedies.is_empty(),
+        "binary plist with non-ASCII path must keep nvm copy: {nvm:?}"
+    );
+}
+
+#[tokio::test]
+async fn finding13_externally_hard_linked_runtime_subtracts_shared_bytes_from_size() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().canonicalize().unwrap();
+    let fnm_dir = home.join(".fnm/node-versions/v20.11.0");
+    let node_bin = fnm_dir.join("installation/bin/node");
+    mk_exe(&node_bin);
+    // Write enough bytes to allocate real disk blocks, then hard-link it outside the root.
+    std::fs::write(&node_bin, vec![b'A'; 16384]).unwrap();
+    let external = home.join("kept-hardlink-node");
+    std::fs::hard_link(&node_bin, &external).unwrap();
+
+    // Provide a completed DirTree covering Home (the cached-tree path).
+    let res = crate::scan::walk::walk(
+        &home,
+        crate::scan::walk::WalkOptions::default(),
+        &crate::scan::walk::NoVisitor,
+        None,
+        &|| false,
+    );
+    let tree = Arc::new(crate::scan::walk::DirTree::from_result(
+        home.clone(),
+        res,
+        std::time::Instant::now(),
+    ));
+    let bus = bus_with_tree(tree);
+
+    let (tx, mut rx) = tokio::sync::mpsc::channel(256);
+    let mut config = Config::default();
+    config.tools.homebrew_prefix = Some(home.join("homebrew").display().to_string());
+    let paths = Paths::from_home(&home);
+    paths
+        .shell_probes
+        .set(Arc::new(complete_empty_probes(&home)))
+        .unwrap();
+    let ctx = ScanCtx {
+        tx,
+        token: tokio_util::sync::CancellationToken::new(),
+        gen: 1,
+        config: Arc::new(config),
+        paths: Arc::new(paths),
+        runner: Arc::new(ok_lsof_mock()),
+        current: ScannerId::Runtimes,
+        repo_tx: None,
+        repo_rx: None,
+        fs_discovery_only: false,
+    };
+    RuntimesScanner::with_bus(bus).scan(ctx).await.unwrap();
+    let findings = drain(&mut rx).await;
+
+    let fnm = findings
+        .iter()
+        .find(|f| f.meta_str("manager") == Some("fnm"))
+        .expect("expected fnm finding");
+    let total = fnm.meta["total_bytes"]
+        .as_u64()
+        .expect("meta.total_bytes should hold full allocation");
+    assert!(
+        total >= 16384,
+        "total allocation should be >= 16384, got {total}"
+    );
+    assert_eq!(
+        fnm.size_bytes,
+        Some(0),
+        "size_bytes must equal freeable bytes (0 when only file is externally hard-linked)"
+    );
+    assert_eq!(fnm.remedies[0].reclaims_bytes, Some(0));
+}
+
+#[tokio::test]
+async fn finding1_executable_checks_and_cleanup_recheck() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().canonicalize().unwrap();
+
+    // Non-executable regular file is rejected.
+    let non_exec = home.join(".nvm/versions/node/v18.0.0");
+    std::fs::create_dir_all(non_exec.join("bin")).unwrap();
+    std::fs::write(non_exec.join("bin/node"), b"#!/bin/sh\n").unwrap();
+    std::fs::set_permissions(
+        non_exec.join("bin/node"),
+        std::fs::Permissions::from_mode(0o644),
+    )
+    .unwrap();
+
+    // Symlink pointing outside root is rejected.
+    let outside_exe = home.join("outside-bin");
+    mk_exe(&outside_exe);
+    let escaped = home.join(".nvm/versions/node/v19.0.0");
+    std::fs::create_dir_all(escaped.join("bin")).unwrap();
+    symlink(&outside_exe, escaped.join("bin/node")).unwrap();
+
+    // Symlink resolving inside root to an executable is accepted.
+    let in_root = home.join(".nvm/versions/node/v20.0.0");
+    mk_exe(&in_root.join("libexec/real-node"));
+    std::fs::create_dir_all(in_root.join("bin")).unwrap();
+    symlink("../libexec/real-node", in_root.join("bin/node")).unwrap();
+
+    let (tx, mut rx) = tokio::sync::mpsc::channel(256);
+    let mut cfg = Config::default();
+    cfg.tools.homebrew_prefix = Some(home.join("homebrew").display().to_string());
+    let paths = Paths::from_home(&home);
+    paths
+        .shell_probes
+        .set(Arc::new(complete_empty_probes(&home)))
+        .unwrap();
+    let ctx = ScanCtx {
+        tx,
+        token: tokio_util::sync::CancellationToken::new(),
+        gen: 1,
+        config: Arc::new(cfg),
+        paths: Arc::new(paths),
+        runner: Arc::new(ok_lsof_mock()),
+        current: ScannerId::Runtimes,
+        repo_tx: None,
+        repo_rx: None,
+        fs_discovery_only: false,
+    };
+    RuntimesScanner::default().scan(ctx).await.unwrap();
+    let findings = drain(&mut rx).await;
+
+    assert_eq!(
+        findings.len(),
+        1,
+        "only v20.0.0 should be accepted: {findings:?}"
+    );
+    let v20 = &findings[0];
+    assert_eq!(v20.meta_str("version"), Some("v20.0.0"));
+    assert_eq!(v20.remedies.len(), 1);
+
+    // Before cleanup, delete bin/node inside v20.0.0 -> cleanup must refuse!
+    std::fs::remove_file(in_root.join("bin/node")).unwrap();
+    let empty_bin = home.join("empty-bin");
+    std::fs::create_dir_all(&empty_bin).unwrap();
+    let mock = mock_shell_probes(ok_lsof_mock(), &home, &empty_bin);
+    let engine = crate::remedy::RemedyEngine::new(crate::config::DeleteMode::Rm);
+    let actions = engine.plan(&[(v20.id, v20.remedies[0].clone())]);
+    let deps = test_exec_deps(&home, mock);
+    let (report, _) = crate::cleanup::preflight_refresh(
+        &actions,
+        &deps,
+        &tokio_util::sync::CancellationToken::new(),
+    )
+    .await;
+    assert!(report.ok.is_empty());
+    assert_eq!(report.refused.len(), 1);
+    assert!(
+        report.refused[0].reason.contains("executable"),
+        "expected executable check failure, got: {}",
+        report.refused[0].reason
+    );
+}
+
+#[tokio::test]
+async fn finding3_old_saved_plan_fails_closed_and_new_project_pin_refuses_cleanup() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().canonicalize().unwrap();
+
+    // 1. Old saved plan JSON without new identity fields must deserialize cleanly and fail closed.
+    let old_json = serde_json::json!({
+        "kind": "unused_runtime",
+        "root": home.join(".nvm/versions/node/v20.5.0"),
+        "command": "node",
+    });
+    let old_guard: Guard = serde_json::from_value(old_json).expect("old plan must not panic");
+    let empty_bin = home.join("empty-bin");
+    std::fs::create_dir_all(&empty_bin).unwrap();
+    let mock = mock_shell_probes(ok_lsof_mock(), &home, &empty_bin);
+    let old_remedy = Remedy::new(
+        "Move to Trash",
+        RemedyCommand::Trash {
+            path: home.join(".nvm/versions/node/v20.5.0"),
+        },
+    )
+    .destructive()
+    .guard(old_guard);
+    let engine = crate::remedy::RemedyEngine::new(crate::config::DeleteMode::Rm);
+    let old_actions = engine.plan(&[(
+        crate::model::FindingId::new(crate::model::FindingKind::RuntimeVersion, "old"),
+        old_remedy,
+    )]);
+    let deps = test_exec_deps(&home, mock);
+    let (old_report, _) = crate::cleanup::preflight_refresh(
+        &old_actions,
+        &deps,
+        &tokio_util::sync::CancellationToken::new(),
+    )
+    .await;
+    assert!(old_report.ok.is_empty());
+    assert_eq!(old_report.refused.len(), 1);
+    assert!(
+        old_report.refused[0].reason.contains("older plan"),
+        "unexpected refusal reason: {}",
+        old_report.refused[0].reason
+    );
+
+    // 2. Recorded project gains a new .nvmrc pin after scan -> cleanup refuses!
+    let node_dir = home.join(".nvm/versions/node/v20.5.0");
+    mk_exe(&node_dir.join("bin/node"));
+    let proj = home.join("code/my-app");
+    std::fs::create_dir_all(&proj).unwrap();
+    std::fs::write(proj.join("package.json"), "{}\n").unwrap();
+
+    let (tx, mut rx) = tokio::sync::mpsc::channel(256);
+    let mut cfg = Config::default();
+    cfg.tools.homebrew_prefix = Some(home.join("homebrew").display().to_string());
+    let paths = Paths::from_home(&home);
+    paths
+        .shell_probes
+        .set(Arc::new(complete_empty_probes(&home)))
+        .unwrap();
+    let ctx = ScanCtx {
+        tx,
+        token: tokio_util::sync::CancellationToken::new(),
+        gen: 1,
+        config: Arc::new(cfg),
+        paths: Arc::new(paths),
+        runner: Arc::new(ok_lsof_mock()),
+        current: ScannerId::Runtimes,
+        repo_tx: None,
+        repo_rx: None,
+        fs_discovery_only: false,
+    };
+    RuntimesScanner::default().scan(ctx).await.unwrap();
+    let findings = drain(&mut rx).await;
+    let nvm_f = findings
+        .iter()
+        .find(|f| f.meta_str("manager") == Some("nvm"))
+        .unwrap();
+    assert_eq!(nvm_f.remedies.len(), 1);
+
+    // Positive check: before adding the pin, cleanup approves!
+    let actions = engine.plan(&[(nvm_f.id, nvm_f.remedies[0].clone())]);
+    let deps_ok = test_exec_deps(&home, mock_shell_probes(ok_lsof_mock(), &home, &empty_bin));
+    let (ok_report, _) = crate::cleanup::preflight_refresh(
+        &actions,
+        &deps_ok,
+        &tokio_util::sync::CancellationToken::new(),
+    )
+    .await;
+    assert_eq!(
+        ok_report.ok.len(),
+        1,
+        "unchanged unused runtime should pass: {ok_report:?}"
+    );
+
+    // Now add .nvmrc inside the recorded project -> cleanup refuses!
+    std::fs::write(proj.join(".nvmrc"), "20.5.0\n").unwrap();
+    let deps_pin = test_exec_deps(&home, mock_shell_probes(ok_lsof_mock(), &home, &empty_bin));
+    let (pin_report, _) = crate::cleanup::preflight_refresh(
+        &actions,
+        &deps_pin,
+        &tokio_util::sync::CancellationToken::new(),
+    )
+    .await;
+    assert!(pin_report.ok.is_empty());
+    assert_eq!(pin_report.refused.len(), 1);
+    assert!(
+        pin_report.refused[0].reason.contains("my-app"),
+        "expected project pin refusal, got: {}",
+        pin_report.refused[0].reason
+    );
+}
+
+#[tokio::test]
+async fn finding4_scan_respects_mise_and_rustup_env_overrides() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().canonicalize().unwrap();
+    mk_exe(&home.join(".local/share/mise/installs/node/20.5.0/bin/node"));
+    mk_exe(&home.join(".rustup/toolchains/stable-aarch64-apple-darwin/bin/rustc"));
+    mk_exe(&home.join(".rustup/toolchains/1.75.0-aarch64-apple-darwin/bin/rustc"));
+    std::fs::write(
+        home.join(".rustup/settings.toml"),
+        "default_toolchain = \"stable-aarch64-apple-darwin\"\n",
+    )
+    .unwrap();
+
+    for (label, env) in [
+        (
+            "MISE_DATA_DIR",
+            super::discover::ManagerEnv {
+                mise_data_dir: Some(home.join("alt-mise")),
+                rustup_home: Some(home.join("alt-rustup")),
+                ..Default::default()
+            },
+        ),
+        (
+            "MISE_INSTALLS_DIR",
+            super::discover::ManagerEnv {
+                mise_installs_dir: Some(home.join("alt-installs")),
+                rustup_toolchain: Some("1.75.0".into()),
+                ..Default::default()
+            },
+        ),
+        (
+            "XDG_DATA_HOME",
+            super::discover::ManagerEnv {
+                xdg_data_home: Some(home.join("alt-xdg")),
+                rustup_home: Some(home.join("alt-rustup")),
+                ..Default::default()
+            },
+        ),
+    ] {
+        let mock = ok_lsof_mock().on(
+            "rustup",
+            &["toolchain", "list"],
+            "stable-aarch64-apple-darwin (default)\n1.75.0-aarch64-apple-darwin\n",
+        );
+        let (tx, mut rx) = tokio::sync::mpsc::channel(256);
+        let mut cfg = Config::default();
+        cfg.tools.homebrew_prefix = Some(home.join("homebrew").display().to_string());
+        let paths = Paths::from_home(&home);
+        paths
+            .shell_probes
+            .set(Arc::new(complete_empty_probes(&home)))
+            .unwrap();
+        let ctx = ScanCtx {
+            tx,
+            token: tokio_util::sync::CancellationToken::new(),
+            gen: 1,
+            config: Arc::new(cfg),
+            paths: Arc::new(paths),
+            runner: Arc::new(mock),
+            current: ScannerId::Runtimes,
+            repo_tx: None,
+            repo_rx: None,
+            fs_discovery_only: false,
+        };
+        RuntimesScanner::default()
+            .with_env(env)
+            .scan(ctx)
+            .await
+            .unwrap();
+        let findings = drain(&mut rx).await;
+        for f in &findings {
+            assert!(
+                f.remedies.is_empty(),
+                "{label}: mismatched env or active RUSTUP_TOOLCHAIN must keep {}: {f:?}",
+                f.title
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn finding6_library_and_trash_excluded_do_not_block_and_report_coverage() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().canonicalize().unwrap();
+    mk_exe(&home.join(".nvm/versions/node/v20.5.0/bin/node"));
+    std::fs::create_dir_all(home.join("Library/Mail")).unwrap();
+    std::fs::create_dir_all(home.join(".Trash")).unwrap();
+
+    // Exclude ~/Library/Mail and ~/.Trash -> tolerated (non-blocking), named in coverage!
+    let res = crate::scan::walk::walk(
+        &home,
+        crate::scan::walk::WalkOptions {
+            excludes: vec![home.join("Library/Mail"), home.join(".Trash")],
+            ..Default::default()
+        },
+        &crate::scan::walk::NoVisitor,
+        None,
+        &|| false,
+    );
+    let tree = Arc::new(crate::scan::walk::DirTree::from_result(
+        home.clone(),
+        res,
+        std::time::Instant::now(),
+    ));
+    let bus = bus_with_tree(tree);
+
+    let (tx, mut rx) = tokio::sync::mpsc::channel(256);
+    let mut cfg = Config::default();
+    cfg.tools.homebrew_prefix = Some(home.join("homebrew").display().to_string());
+    let paths = Paths::from_home(&home);
+    paths
+        .shell_probes
+        .set(Arc::new(complete_empty_probes(&home)))
+        .unwrap();
+    let ctx = ScanCtx {
+        tx,
+        token: tokio_util::sync::CancellationToken::new(),
+        gen: 1,
+        config: Arc::new(cfg),
+        paths: Arc::new(paths),
+        runner: Arc::new(ok_lsof_mock()),
+        current: ScannerId::Runtimes,
+        repo_tx: None,
+        repo_rx: None,
+        fs_discovery_only: false,
+    };
+    RuntimesScanner::with_bus(bus).scan(ctx).await.unwrap();
+    let findings = drain(&mut rx).await;
+
+    let nvm = findings
+        .iter()
+        .find(|f| f.meta_str("manager") == Some("nvm"))
+        .unwrap();
+    assert_eq!(
+        nvm.severity,
+        Severity::Reclaimable,
+        "~/Library and ~/.Trash exclusions must not block removal: {nvm:?}"
+    );
+    assert_eq!(nvm.remedies.len(), 1);
+    let cov = nvm
+        .coverage
+        .as_deref()
+        .expect("tolerated unchecked folders must be named in coverage");
+    assert!(
+        cov.contains("~/Library"),
+        "coverage missing ~/Library: {cov}"
+    );
+    assert!(cov.contains("~/.Trash"), "coverage missing ~/.Trash: {cov}");
+
+    // Truncated project index (`project_time_budget_secs = 0`) must block removal.
+    let (tx2, mut rx2) = tokio::sync::mpsc::channel(256);
+    let mut cfg2 = Config::default();
+    cfg2.tools.homebrew_prefix = Some(home.join("homebrew").display().to_string());
+    cfg2.tools.project_time_budget_secs = 0;
+    let paths2 = Paths::from_home(&home);
+    paths2
+        .shell_probes
+        .set(Arc::new(complete_empty_probes(&home)))
+        .unwrap();
+    let ctx2 = ScanCtx {
+        tx: tx2,
+        token: tokio_util::sync::CancellationToken::new(),
+        gen: 1,
+        config: Arc::new(cfg2),
+        paths: Arc::new(paths2),
+        runner: Arc::new(ok_lsof_mock()),
+        current: ScannerId::Runtimes,
+        repo_tx: None,
+        repo_rx: None,
+        fs_discovery_only: false,
+    };
+    RuntimesScanner::default().scan(ctx2).await.unwrap();
+    let findings2 = drain(&mut rx2).await;
+    let nvm2 = findings2
+        .iter()
+        .find(|f| f.meta_str("manager") == Some("nvm"))
+        .unwrap();
+    assert!(
+        nvm2.remedies.is_empty(),
+        "truncated project pin search must block removal: {nvm2:?}"
+    );
 }

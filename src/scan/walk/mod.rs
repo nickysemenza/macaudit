@@ -314,6 +314,8 @@ pub struct WalkStats {
     pub entries: AtomicU64,
 }
 
+const MAX_COVERAGE_PATHS: usize = 512;
+
 #[derive(Debug, Default, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 pub struct WalkCoverage {
     pub unreadable: u64,
@@ -326,6 +328,10 @@ pub struct WalkCoverage {
     pub summaries_truncated: bool,
     pub deadline: bool,
     pub entry_limit: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub excluded_paths: Vec<PathBuf>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unreadable_paths: Vec<PathBuf>,
 }
 
 #[derive(Debug)]
@@ -357,6 +363,11 @@ impl WalkResult {
             resource_limited: false,
             coverage: WalkCoverage {
                 unreadable: errors,
+                unreadable_paths: if errors > 0 {
+                    vec![root.to_path_buf()]
+                } else {
+                    Vec::new()
+                },
                 ..WalkCoverage::default()
             },
             memory: None,
@@ -446,6 +457,8 @@ struct Walk<'a> {
     inventory: Option<InventoryCollector>,
     resource_limited: AtomicBool,
     excluded: AtomicU64,
+    excluded_paths: Mutex<Vec<PathBuf>>,
+    unreadable_paths: Mutex<Vec<PathBuf>>,
     aliases: AtomicU64,
     mounts: AtomicU64,
     dataless: AtomicU64,
@@ -750,6 +763,8 @@ fn walk_impl(
         inventory,
         resource_limited: AtomicBool::new(false),
         excluded: AtomicU64::new(0),
+        excluded_paths: Mutex::new(Vec::new()),
+        unreadable_paths: Mutex::new(Vec::new()),
         aliases: AtomicU64::new(0),
         mounts: AtomicU64::new(0),
         dataless: AtomicU64::new(0),
@@ -783,6 +798,12 @@ fn walk_impl(
     let mut threshold_files =
         std::mem::take(&mut *walk.threshold_files.lock().expect("threshold poisoned"));
     threshold_files.sort_by(|a, b| b.alloc.cmp(&a.alloc).then_with(|| a.path.cmp(&b.path)));
+    let mut excluded_paths = std::mem::take(&mut *walk.excluded_paths.lock().unwrap());
+    excluded_paths.sort();
+    excluded_paths.dedup();
+    let mut unreadable_paths = std::mem::take(&mut *walk.unreadable_paths.lock().unwrap());
+    unreadable_paths.sort();
+    unreadable_paths.dedup();
     let coverage = WalkCoverage {
         unreadable: node.errors,
         excluded: walk.excluded.load(Ordering::Relaxed),
@@ -798,6 +819,8 @@ fn walk_impl(
         entry_limit: opts
             .max_entries
             .is_some_and(|limit| walk.entries.load(Ordering::Relaxed) > limit),
+        excluded_paths,
+        unreadable_paths,
     };
     let complete = !walk.stopped.load(Ordering::Relaxed)
         && node.errors == 0
@@ -819,6 +842,20 @@ fn walk_impl(
 }
 
 impl Walk<'_> {
+    fn record_excluded(&self, path: PathBuf) {
+        let mut paths = self.excluded_paths.lock().unwrap();
+        if paths.len() < MAX_COVERAGE_PATHS {
+            paths.push(path);
+        }
+    }
+
+    fn record_unreadable(&self, path: PathBuf) {
+        let mut paths = self.unreadable_paths.lock().unwrap();
+        if paths.len() < MAX_COVERAGE_PATHS {
+            paths.push(path);
+        }
+    }
+
     fn stop_requested(&self) -> bool {
         if self.stopped.load(Ordering::Relaxed) {
             return true;
@@ -840,6 +877,7 @@ impl Walk<'_> {
         }
         let Ok(_materialization) = listing::MaterializationGuard::enter() else {
             node.errors = 1;
+            self.record_unreadable(path.to_path_buf());
             return node;
         };
         if path.components().count() > 256 {
@@ -860,6 +898,7 @@ impl Walk<'_> {
                     node.partial_flags |= PARTIAL_DATALESS;
                 }
                 self.errors.fetch_add(1, Ordering::Relaxed);
+                self.record_unreadable(path.to_path_buf());
                 if let Some(s) = self.stats {
                     s.errors.fetch_add(1, Ordering::Relaxed);
                 }
@@ -889,7 +928,10 @@ impl Walk<'_> {
         if self.stop_requested() {
             return node;
         }
-        self.errors.fetch_add(listing.errors, Ordering::Relaxed);
+        if listing.errors > 0 {
+            self.errors.fetch_add(listing.errors, Ordering::Relaxed);
+            self.record_unreadable(path.to_path_buf());
+        }
         let listed = listing.entries.len() as u64;
         let seen = self.entries.fetch_add(listed, Ordering::Relaxed) + listed;
         if self.opts.max_entries.is_some_and(|max| seen > max) {
@@ -941,6 +983,7 @@ impl Walk<'_> {
                     if self.opts.excludes.iter().any(|x| x == &child) {
                         self.excluded.fetch_add(1, Ordering::Relaxed);
                         node.partial_flags |= PARTIAL_EXCLUDED;
+                        self.record_excluded(child);
                         continue;
                     }
                     if self.opts.same_device && e.mount_point {

@@ -762,7 +762,32 @@ impl UsageEvidence {
                 self.idle(path, *min_idle_secs, bundle_id.as_deref(), deps, token)
                     .await,
             ),
-            Guard::UnusedRuntime { root, command } => Some(self.unused(root, command, deps).await),
+            Guard::UnusedRuntime {
+                root,
+                command,
+                manager,
+                runtime,
+                raw_tool,
+                version,
+                aliases,
+                checked_projects,
+            } => Some(
+                self.unused(
+                    &crate::scan::runtimes::RuntimeGuardTarget {
+                        root: root.clone(),
+                        command: command.clone(),
+                        manager: manager.clone(),
+                        runtime: runtime.clone(),
+                        raw_tool: raw_tool.clone(),
+                        version: version.clone(),
+                        aliases: aliases.clone(),
+                        checked_projects: checked_projects.clone(),
+                    },
+                    deps,
+                    token,
+                )
+                .await,
+            ),
             _ => None,
         }
     }
@@ -810,21 +835,30 @@ impl UsageEvidence {
         .map(|_| ())
     }
 
-    async fn unused(&self, root: &Path, command: &str, deps: &ExecDeps) -> Result<(), String> {
-        if let Some(held) = self.in_use.as_ref().map_err(Clone::clone)?.holder(root) {
-            return Err(format!("in use by a running process: {}", held.display()));
-        }
+    async fn unused(
+        &self,
+        target: &crate::scan::runtimes::RuntimeGuardTarget,
+        deps: &ExecDeps,
+        token: &CancellationToken,
+    ) -> Result<(), String> {
         let shells = self
             .shells
             .clone()
             .ok_or("could not check every shell's PATH")?;
-        let (root, command) = (root.to_path_buf(), command.to_string());
-        let (paths, config) = (deps.paths.clone(), deps.config.clone());
-        tokio::task::spawn_blocking(move || {
-            crate::scan::runtimes::still_unused(&root, &command, &shells, &paths, &config.tools)
-        })
+        let in_use = match &self.in_use {
+            Ok(u) => Ok(u.as_ref()),
+            Err(e) => Err(e.as_str()),
+        };
+        crate::scan::runtimes::still_unused(
+            target,
+            in_use,
+            &shells,
+            &deps.paths,
+            &deps.config.tools,
+            deps.runner.as_ref(),
+            token,
+        )
         .await
-        .map_err(|e| format!("could not check what uses it: {e}"))?
     }
 }
 
@@ -1906,6 +1940,12 @@ mod tests {
                     Guard::UnusedRuntime {
                         root: dir.clone(),
                         command: "bun".into(),
+                        manager: Some("standalone".into()),
+                        runtime: Some("bun".into()),
+                        raw_tool: Some("bun".into()),
+                        version: Some("unknown".into()),
+                        aliases: Vec::new(),
+                        checked_projects: Vec::new(),
                     },
                 ),
                 "every shell",
@@ -2264,10 +2304,10 @@ mod tests {
         std::os::unix::fs::symlink(&launcher_target, &launcher_link).unwrap();
 
         // Action 5: UnusedRuntime whose binary gets picked up by fresh shell probes after Action 0.
-        let runtime_root = home.join("05-runtime");
-        let runtime_bin = runtime_root.join("bin");
+        let runtime_bin = home.join(".bun/bin");
         std::fs::create_dir_all(&runtime_bin).unwrap();
         let runtime_exe = runtime_bin.join("bun");
+        let runtime_root = runtime_exe.clone();
         std::fs::write(&runtime_exe, "#!/bin/sh\n").unwrap();
         {
             use std::os::unix::fs::PermissionsExt;
@@ -2368,6 +2408,12 @@ mod tests {
                 .guard(Guard::UnusedRuntime {
                     root: runtime_root.clone(),
                     command: "bun".into(),
+                    manager: Some("standalone".into()),
+                    runtime: Some("bun".into()),
+                    raw_tool: Some("bun".into()),
+                    version: Some("unknown".into()),
+                    aliases: Vec::new(),
+                    checked_projects: Vec::new(),
                 }),
             );
 
@@ -2409,9 +2455,18 @@ mod tests {
         );
         deps.trash = trash.clone();
         deps.runner = runner;
-        let (tx, _rx) = mpsc::channel(64);
+        let (tx, mut rx) = mpsc::channel(64);
         let report =
             run_confirmed_batch(confirmed, current, deps, tx, CancellationToken::new()).await;
+        let Some(ExecEvent::PreflightDone(preflight)) = rx.recv().await else {
+            panic!("the batch reports its preflight first");
+        };
+        assert_eq!(
+            preflight.ok.len(),
+            6,
+            "everything was removable when the batch started: {:?}",
+            preflight.refused
+        );
 
         assert_eq!(
             report.executed.len(),
@@ -2449,7 +2504,7 @@ mod tests {
         assert!(
             reasons
                 .iter()
-                .any(|r| r.contains("runs this copy") || r.contains("PATH")),
+                .any(|r| r.contains("picked by") || r.contains("PATH")),
             "{reasons:?}"
         );
         assert!(

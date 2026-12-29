@@ -1,5 +1,6 @@
 //! Shell picking (including explicit shim handling), global Bun package
-//! protection, running-process checks, and guarded removal policy.
+//! protection, running-process checks, and the single guarded removal policy
+//! shared by both scanning and cleanup preflight.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -11,7 +12,7 @@ use crate::scan::shell_probe::ShellProbes;
 use crate::scan::sizing::SharedSize;
 use crate::scan::usage::InUse;
 
-use super::discover::RuntimeCopy;
+use super::discover::{ManagerEnv, RuntimeCopy};
 use super::pins::MatchedPin;
 
 #[derive(Clone, Debug, Default)]
@@ -77,7 +78,9 @@ pub(crate) fn shim_manager_for_hit(
     command: &str,
     paths: &Paths,
     config: &ToolsConfig,
+    env: &ManagerEnv,
 ) -> Option<&'static str> {
+    let mise_shims_env = env.mise_shims_dir(paths);
     let mise_shims_local = paths.expand("~/.local/share/mise/shims");
     let mise_shims_legacy = paths.expand("~/.mise/shims");
     let asdf_shims = paths.expand("~/.asdf/shims");
@@ -87,7 +90,10 @@ pub(crate) fn shim_manager_for_hit(
 
     let hops = link_hops(hit);
     for hop in &hops {
-        if path_under(hop, &mise_shims_local) || path_under(hop, &mise_shims_legacy) {
+        if path_under(hop, &mise_shims_env)
+            || path_under(hop, &mise_shims_local)
+            || path_under(hop, &mise_shims_legacy)
+        {
             return Some("mise");
         }
         if path_under(hop, &asdf_shims) {
@@ -134,6 +140,7 @@ pub(crate) fn evaluate_shell_picks(
     probes: &ShellProbes,
     paths: &Paths,
     config: &ToolsConfig,
+    env: &ManagerEnv,
 ) -> ShellPickInfo {
     let mut picked: BTreeSet<String> = BTreeSet::new();
     let mut direct: BTreeSet<String> = BTreeSet::new();
@@ -155,16 +162,20 @@ pub(crate) fn evaluate_shell_picks(
         let Some(hit) = hit else {
             continue;
         };
-        let Some(shim_mgr) = shim_manager_for_hit(&hit, &copy.command, paths, config) else {
+        let Some(shim_mgr) = shim_manager_for_hit(&hit, &copy.command, paths, config, env) else {
             continue;
         };
         if shim_mgr != copy.manager {
             continue;
         }
         if copy.manager == "rustup" {
-            // For rustup, the proxy invokes the active default toolchain (or
-            // an override/pin handled separately).
-            if copy.rustup.as_ref().and_then(|r| r.is_default) == Some(true) {
+            // For rustup, the proxy invokes the active or default toolchain
+            // (overrides/pins are handled separately).
+            let rustup_active_or_default = copy
+                .rustup
+                .as_ref()
+                .is_some_and(|r| r.is_default == Some(true) || r.is_active == Some(true));
+            if rustup_active_or_default {
                 picked.insert(probe.label());
                 via_shim = true;
             }
@@ -208,19 +219,32 @@ pub(crate) fn check_bun_global_packages(bun_home: &Path) -> Result<Vec<String>, 
     Ok(deps.into_iter().collect())
 }
 
+/// Inputs to the single shared removal policy used by both scanning and
+/// cleanup preflight.
+pub(crate) struct RemovalInputs<'a> {
+    pub copy: &'a RuntimeCopy,
+    pub held: Option<String>,
+    pub walk_blocking_reason: Option<&'a str>,
+    pub pins_incomplete: Option<&'a str>,
+    pub pick: &'a ShellPickInfo,
+    pub probes_complete: bool,
+    pub matched_pins: &'a [MatchedPin],
+    pub in_use: Result<&'a InUse, &'a str>,
+    /// `Some` at scan time (required for sizing and reclaimable bytes); `None`
+    /// at cleanup preflight (already sized during scan).
+    pub measurement: Option<SharedSize>,
+    pub bun_globals: &'a Result<Vec<String>, String>,
+    /// Checked project directories recorded into `Guard::UnusedRuntime`.
+    pub checked_projects: &'a [PathBuf],
+    /// At cleanup preflight for `mise` and `rustup`: result of querying the
+    /// manager itself (`mise where` / `rustup which`).
+    pub manager_verified: Option<&'a Result<(), String>>,
+}
+
 /// Decide whether `copy` is eligible for a guarded removal action or must be
-/// kept (with the reason(s) recorded in `kept_because`).
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn evaluate_removal(
-    copy: &RuntimeCopy,
-    held: Option<String>,
-    pick: &ShellPickInfo,
-    probes_complete: bool,
-    matched_pins: &[MatchedPin],
-    in_use: &Result<InUse, String>,
-    measurement: SharedSize,
-    bun_globals: &Result<Vec<String>, String>,
-) -> RemovalDecision {
+/// kept (with every reason recorded in `kept_because`).
+pub(crate) fn evaluate_removal(inputs: RemovalInputs<'_>) -> RemovalDecision {
+    let copy = inputs.copy;
     let mut reasons: Vec<String> = Vec::new();
 
     if copy.manager == "homebrew" {
@@ -231,8 +255,28 @@ pub(crate) fn evaluate_removal(
         };
     }
 
-    if !probes_complete {
+    if let Some(relocated) = &copy.relocated_reason {
+        reasons.push(relocated.clone());
+    }
+
+    if let Some(mismatch) = &copy.env_mismatch_reason {
+        reasons.push(mismatch.clone());
+    }
+
+    if let Some(Err(err)) = inputs.manager_verified {
+        reasons.push(err.clone());
+    }
+
+    if !inputs.probes_complete {
         reasons.push("shell PATH probes were incomplete".into());
+    }
+
+    if let Some(reason) = inputs.walk_blocking_reason {
+        reasons.push(reason.to_string());
+    }
+
+    if let Some(reason) = inputs.pins_incomplete {
+        reasons.push(reason.to_string());
     }
 
     if copy.manager == "rustup" {
@@ -240,14 +284,28 @@ pub(crate) fn evaluate_removal(
         if rustup.is_some_and(|r| r.settings_unreadable) {
             reasons.push("could not read ~/.rustup/settings.toml".into());
         }
-        match rustup.and_then(|r| r.is_default) {
-            Some(true) => reasons.push("active default rustup toolchain".into()),
-            None => reasons.push("could not confirm default rustup toolchain".into()),
-            Some(false) => {
-                if !pick.direct_picked_by.is_empty() {
-                    reasons.push(format!("picked by {}", pick.direct_picked_by.join(", ")));
-                }
-            }
+        let is_default = rustup.and_then(|r| r.is_default);
+        let is_active = rustup.and_then(|r| r.is_active);
+        match (is_active, is_default) {
+            (Some(true), Some(true)) => reasons.push("active default rustup toolchain".into()),
+            (Some(true), _) => reasons.push("active rustup toolchain".into()),
+            (_, Some(true)) => reasons.push("default rustup toolchain".into()),
+            _ => {}
+        }
+        if is_default.is_none() {
+            reasons.push("could not confirm default rustup toolchain".into());
+        }
+        if is_active.is_none() {
+            reasons.push("could not confirm active rustup toolchain".into());
+        }
+        if is_default == Some(false)
+            && is_active == Some(false)
+            && !inputs.pick.direct_picked_by.is_empty()
+        {
+            reasons.push(format!(
+                "picked by {}",
+                inputs.pick.direct_picked_by.join(", ")
+            ));
         }
         if let Some(r) = rustup {
             if !r.overrides.is_empty() {
@@ -257,29 +315,33 @@ pub(crate) fn evaluate_removal(
                 ));
             }
         }
-    } else if !pick.picked_by.is_empty() {
-        if pick.via_shim {
+    } else if !inputs.pick.picked_by.is_empty() {
+        if inputs.pick.via_shim {
             reasons.push(format!(
                 "picked by {} (via {} shim)",
-                pick.picked_by.join(", "),
+                inputs.pick.picked_by.join(", "),
                 copy.manager
             ));
         } else {
-            reasons.push(format!("picked by {}", pick.picked_by.join(", ")));
+            reasons.push(format!("picked by {}", inputs.pick.picked_by.join(", ")));
         }
     }
 
-    if pick.picked_by.is_empty() {
-        reasons.extend(held);
+    if let Some(held) = inputs.held {
+        // Keep reference/incompleteness reasons even if a shell pick was
+        // absent, and avoid duplicating a shell pick message already recorded.
+        if inputs.pick.picked_by.is_empty() || !held.contains("through ") {
+            reasons.push(held);
+        }
     }
 
-    if !matched_pins.is_empty() {
-        let labels: Vec<String> = matched_pins.iter().map(MatchedPin::label).collect();
+    if !inputs.matched_pins.is_empty() {
+        let labels: Vec<String> = inputs.matched_pins.iter().map(MatchedPin::label).collect();
         reasons.push(format!("pinned by project {}", labels.join(", ")));
     }
 
     if copy.manager == "standalone" && copy.runtime == "bun" {
-        match bun_globals {
+        match inputs.bun_globals {
             Err(err) => reasons.push(err.clone()),
             Ok(pkgs) if !pkgs.is_empty() => {
                 reasons.push(format!(
@@ -291,7 +353,7 @@ pub(crate) fn evaluate_removal(
         }
     }
 
-    match in_use {
+    match inputs.in_use {
         Err(err) => reasons.push(format!("could not check open files ({err})")),
         Ok(used) => {
             if let Some(held) = used.holder(&copy.root) {
@@ -300,8 +362,10 @@ pub(crate) fn evaluate_removal(
         }
     }
 
-    if !measurement.complete {
-        reasons.push("incomplete directory measurement".into());
+    if let Some(measurement) = inputs.measurement {
+        if !measurement.complete {
+            reasons.push("incomplete directory measurement".into());
+        }
     }
 
     if !reasons.is_empty() {
@@ -312,14 +376,18 @@ pub(crate) fn evaluate_removal(
         };
     }
 
-    let reclaims = Some(
-        measurement
-            .bytes
-            .saturating_sub(measurement.externally_linked),
-    );
+    let reclaims = inputs
+        .measurement
+        .map(|m| m.bytes.saturating_sub(m.externally_linked));
     let guard = Guard::UnusedRuntime {
         root: copy.root.clone(),
         command: copy.command.clone(),
+        manager: Some(copy.manager.clone()),
+        runtime: Some(copy.runtime.clone()),
+        raw_tool: Some(copy.raw_tool.clone()),
+        version: Some(copy.version.clone()),
+        aliases: copy.aliases.clone(),
+        checked_projects: inputs.checked_projects.to_vec(),
     };
     let remedy = match copy.manager.as_str() {
         "mise" => Remedy::new(

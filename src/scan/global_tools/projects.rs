@@ -76,6 +76,11 @@ pub struct ProjectIndex {
     refs: BTreeMap<String, Vec<ProjectRef>>,
     /// Lowercased tokens seen in CI workflows, per project.
     ci_tokens: Vec<(PathBuf, PathBuf, BTreeSet<String>)>,
+    /// Every project directory visited during indexing (even if it yielded no
+    /// package references, e.g. a dependency-free `package.json` with `.nvmrc`).
+    scanned_dirs: BTreeSet<PathBuf>,
+    /// Directories that could not be listed during `index_roots`.
+    unreadable_dirs: Vec<PathBuf>,
     pub coverage: ProjectCoverage,
 }
 
@@ -131,15 +136,21 @@ impl ProjectIndex {
         out
     }
 
-    /// Distinct project directories that contributed references to this index.
+    /// Distinct project directories that contributed references or were
+    /// scanned during indexing.
     pub(crate) fn project_dirs(&self) -> Vec<PathBuf> {
-        let dirs: BTreeSet<PathBuf> = self
+        let mut dirs: BTreeSet<PathBuf> = self
             .refs
             .values()
             .flatten()
             .map(|r| r.project.clone())
             .collect();
+        dirs.extend(self.scanned_dirs.iter().cloned());
         dirs.into_iter().collect()
+    }
+
+    pub(crate) fn unreadable_dirs(&self) -> &[PathBuf] {
+        &self.unreadable_dirs
     }
 
     fn push(&mut self, r: ProjectRef) {
@@ -409,8 +420,10 @@ fn index_python(idx: &mut ProjectIndex, project: &Path) {
 fn index_version_files(idx: &mut ProjectIndex, project: &Path) {
     if let Ok(text) = std::fs::read_to_string(project.join(".tool-versions")) {
         for line in text.lines() {
+            let line = line.split('#').next().unwrap_or(line).trim();
             let mut it = line.split_whitespace();
-            if let (Some(tool), Some(ver)) = (it.next(), it.next()) {
+            let Some(tool) = it.next() else { continue };
+            for ver in it {
                 idx.push(ProjectRef {
                     project: project.to_path_buf(),
                     source: project.join(".tool-versions"),
@@ -605,6 +618,7 @@ pub fn index_roots(roots: &[PathBuf], max_depth: usize, budget: Duration) -> Pro
         }
         if is_project(&dir) {
             idx.coverage.scanned += 1;
+            idx.scanned_dirs.insert(dir.clone());
             index_package_json(&mut idx, &dir);
             index_lockfiles(&mut idx, &dir);
             index_python(&mut idx, &dir);
@@ -615,7 +629,18 @@ pub fn index_roots(roots: &[PathBuf], max_depth: usize, budget: Duration) -> Pro
         if depth >= max_depth {
             continue;
         }
-        for e in list_dir(&dir) {
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(rd) => {
+                let mut v: Vec<PathBuf> = rd.filter_map(|e| e.ok().map(|e| e.path())).collect();
+                v.sort();
+                v
+            }
+            Err(_) => {
+                idx.unreadable_dirs.push(dir.clone());
+                continue;
+            }
+        };
+        for e in entries {
             let n = file_name(&e);
             if n.starts_with('.') || SKIP_DIRS.contains(&n.as_str()) {
                 continue;
@@ -647,8 +672,13 @@ pub(crate) fn index_candidate_dirs(
             || dir.join("rust-toolchain").exists()
             || dir.join("rust-toolchain.toml").exists()
             || dir.join(".nvmrc").exists()
+            || dir.join(".ruby-version").exists()
+            || dir.join(".bun-version").exists()
+            || dir.join("mise.local.toml").exists()
+            || dir.join(".mise.local.toml").exists()
         {
             idx.coverage.scanned += 1;
+            idx.scanned_dirs.insert(dir.clone());
             index_package_json(&mut idx, &dir);
             index_version_files(&mut idx, &dir);
             index_bootstrap_scripts(&mut idx, &dir);
@@ -785,5 +815,27 @@ pub(crate) mod tests {
         assert_eq!(idx.coverage.scanned, 0);
         let idx = index_roots(&[tmp.path().to_path_buf()], 4, Duration::from_secs(0));
         assert!(idx.coverage.truncated);
+    }
+
+    #[test]
+    fn tool_versions_preserves_every_version_on_line() {
+        let tmp = tempfile::tempdir().unwrap();
+        let proj = tmp.path().join("app");
+        std::fs::create_dir_all(&proj).unwrap();
+        std::fs::write(
+            proj.join(".tool-versions"),
+            "nodejs 22.0.0 16.0.0 # comment\npython 3.12.1 3.11.9\n",
+        )
+        .unwrap();
+        let idx = index_roots(&[tmp.path().to_path_buf()], 4, Duration::from_secs(5));
+        let node_vers: Vec<Option<String>> = idx
+            .version_pins(&["nodejs"])
+            .into_iter()
+            .map(|r| r.declared_version)
+            .collect();
+        assert_eq!(
+            node_vers,
+            vec![Some("22.0.0".to_string()), Some("16.0.0".to_string())]
+        );
     }
 }

@@ -1324,7 +1324,17 @@ impl AuditStore {
             let bytes: u64 = map
                 .values()
                 .filter(|f| f.severity == Severity::Reclaimable && !is_brew_summary_row(f))
-                .filter_map(|f| f.size_bytes)
+                .filter_map(|f| {
+                    if f.kind == FindingKind::RuntimeVersion {
+                        f.remedies
+                            .iter()
+                            .find(|r| !r.alternative)
+                            .and_then(|r| r.reclaims_bytes)
+                            .or(f.size_bytes)
+                    } else {
+                        f.size_bytes
+                    }
+                })
                 .sum();
             cache.by_section.insert(*sec, bytes);
         }
@@ -1483,7 +1493,16 @@ impl AuditStore {
                 if f.severity != Severity::Reclaimable || is_brew_summary_row(f) {
                     continue;
                 }
-                let Some(sz) = f.size_bytes.filter(|&b| b > 0) else {
+                let sz = if f.kind == FindingKind::RuntimeVersion {
+                    f.remedies
+                        .iter()
+                        .find(|r| !r.alternative)
+                        .and_then(|r| r.reclaims_bytes)
+                        .or(f.size_bytes)
+                } else {
+                    f.size_bytes
+                };
+                let Some(sz) = sz.filter(|&b| b > 0) else {
                     continue;
                 };
                 let label = match f.kind {
@@ -2373,9 +2392,9 @@ impl AuditStore {
             .filter_map(|f| {
                 let choice = self.remedy_choice.get(&f.id).copied();
                 let rems = execution_remedies(f, choice);
-                let bytes: u64 = rems.iter().filter_map(|r| r.reclaims_bytes).sum();
-                if bytes > 0 {
-                    Some(bytes)
+                let has_explicit_reclaims = rems.iter().any(|r| r.reclaims_bytes.is_some());
+                if has_explicit_reclaims {
+                    Some(rems.iter().filter_map(|r| r.reclaims_bytes).sum())
                 } else {
                     f.size_bytes
                 }
@@ -3276,5 +3295,80 @@ mod tests {
         // When scan is cancelled without a tree, pending clears.
         store.cancel_scan();
         assert!(!store.explore_search_pending);
+    }
+
+    #[test]
+    fn runtime_reclaimable_totals_use_freeable_bytes_not_total_allocation() {
+        let mut store = fake_store_completed();
+        store.findings.clear();
+        store.marked.clear();
+
+        let shared_only = Finding::new(
+            FindingKind::RuntimeVersion,
+            "/tmp/fnm/v20.11.0",
+            "fnm node v20.11.0",
+        )
+        .size(0)
+        .severity(Severity::Reclaimable)
+        .meta(serde_json::json!({
+            "manager": "fnm",
+            "runtime": "node",
+            "version": "v20.11.0",
+            "total_bytes": 16384,
+            "externally_linked_bytes": 16384,
+        }))
+        .remedy(
+            macaudit::model::Remedy::new(
+                "Move to Trash",
+                macaudit::model::RemedyCommand::Trash {
+                    path: PathBuf::from("/tmp/fnm/v20.11.0"),
+                },
+            )
+            .destructive()
+            .reclaims(Some(0)),
+        );
+
+        let partial = Finding::new(
+            FindingKind::RuntimeVersion,
+            "/tmp/nvm/v18.0.0",
+            "nvm node v18.0.0",
+        )
+        .size(8192)
+        .severity(Severity::Reclaimable)
+        .meta(serde_json::json!({
+            "manager": "nvm",
+            "runtime": "node",
+            "version": "v18.0.0",
+            "total_bytes": 24576,
+            "externally_linked_bytes": 16384,
+        }))
+        .remedy(
+            macaudit::model::Remedy::new(
+                "Move to Trash",
+                macaudit::model::RemedyCommand::Trash {
+                    path: PathBuf::from("/tmp/nvm/v18.0.0"),
+                },
+            )
+            .destructive()
+            .reclaims(Some(4096)),
+        );
+
+        let mut map = BTreeMap::new();
+        map.insert(shared_only.id, shared_only.clone());
+        map.insert(partial.id, partial.clone());
+        store.findings.insert(ScannerId::Runtimes, map);
+        store.findings_version = store.findings_version.wrapping_add(1);
+
+        assert_eq!(store.section_reclaimable_bytes(ScannerId::Runtimes), 4096);
+        assert_eq!(store.total_reclaimable_bytes(), 4096);
+        assert_eq!(
+            store.reclaimable_breakdown(),
+            vec![("Toolchains".to_string(), 4096)]
+        );
+
+        store.marked.insert(shared_only.id);
+        assert_eq!(store.marked_reclaimable_bytes(), 0);
+        store.marked.insert(partial.id);
+        assert_eq!(store.marked_reclaimable_bytes(), 4096);
     }
 }

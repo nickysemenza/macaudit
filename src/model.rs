@@ -475,10 +475,30 @@ pub enum Guard {
         path: PathBuf,
         expected_target: PathBuf,
     },
-    /// A runtime copy offered because nothing uses it: no process holds
-    /// `root`, every probed shell still answers, and none picks `command`
-    /// from `root`.
-    UnusedRuntime { root: PathBuf, command: String },
+    /// A runtime copy offered because nothing uses it: re-validated right
+    /// before removal with the same policy the scan uses (install identity,
+    /// manager root resolution, shell picks including shims, manager defaults,
+    /// rustup active/default/overrides, Bun globals, references, sibling
+    /// aliases, recorded project pins/venvs, and open files).
+    ///
+    /// Optional identity fields default to `None` so older saved plans
+    /// deserialize cleanly and fail closed rather than panicking.
+    UnusedRuntime {
+        root: PathBuf,
+        command: String,
+        #[serde(default)]
+        manager: Option<String>,
+        #[serde(default)]
+        runtime: Option<String>,
+        #[serde(default)]
+        raw_tool: Option<String>,
+        #[serde(default)]
+        version: Option<String>,
+        #[serde(default)]
+        aliases: Vec<String>,
+        #[serde(default)]
+        checked_projects: Vec<PathBuf>,
+    },
 }
 
 /// The concrete thing a remedy does. Every path/arg comes from the scan itself.

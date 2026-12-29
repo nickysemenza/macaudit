@@ -1415,9 +1415,28 @@ pub fn finding_storage_bytes(finding: &Finding) -> Result<usize, InventoryError>
                 retained.path(path);
                 retained.path(expected_target);
             }
-            Some(Guard::UnusedRuntime { root, command }) => {
+            Some(Guard::UnusedRuntime {
+                root,
+                command,
+                manager,
+                runtime,
+                raw_tool,
+                version,
+                aliases,
+                checked_projects,
+            }) => {
                 retained.path(root);
                 retained.string(command);
+                retained.optional_string(manager.as_ref());
+                retained.optional_string(runtime.as_ref());
+                retained.optional_string(raw_tool.as_ref());
+                retained.optional_string(version.as_ref());
+                for a in aliases {
+                    retained.string(a);
+                }
+                for p in checked_projects {
+                    retained.path(p);
+                }
             }
             None => {}
         }
