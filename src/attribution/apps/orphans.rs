@@ -1348,8 +1348,8 @@ impl FreshAppInventory {
 
         let (mut installed, mut seen_bundles, mut launchd_labels) =
             tokio::task::spawn_blocking(move || -> Result<_, String> {
-                let _materialization =
-                    crate::scan::walk::listing::MaterializationGuard::enter().map_err(|e| {
+                let _materialization = crate::scan::walk::listing::MaterializationGuard::enter()
+                    .map_err(|e| {
                         format!("could not disable cloud materialization for app scan: {e}")
                     })?;
                 let mut seen_bundles: HashSet<PathBuf> = HashSet::new();
@@ -1403,13 +1403,11 @@ impl FreshAppInventory {
         }
 
         // 3. Loaded launchd labels (bounded, fail closed).
-        let lc_out = tokio::time::timeout(
-            LAUNCHCTL_TIMEOUT,
-            runner.run("launchctl", &["list"], token),
-        )
-        .await
-        .map_err(|_| "launchctl list timed out".to_string())?
-        .map_err(|e| format!("could not check launchd items: {e:#}"))?;
+        let lc_out =
+            tokio::time::timeout(LAUNCHCTL_TIMEOUT, runner.run("launchctl", &["list"], token))
+                .await
+                .map_err(|_| "launchctl list timed out".to_string())?
+                .map_err(|e| format!("could not check launchd items: {e:#}"))?;
         if !lc_out.success() {
             return Err(format!(
                 "could not check launchd items: launchctl exited with status {}",
@@ -1421,7 +1419,11 @@ impl FreshAppInventory {
         // 4. Fresh `system_profiler SPApplicationsDataType -json` (bounded, fail closed).
         let sp_out = tokio::time::timeout(
             SYSTEM_PROFILER_TIMEOUT,
-            runner.run("system_profiler", &["SPApplicationsDataType", "-json"], token),
+            runner.run(
+                "system_profiler",
+                &["SPApplicationsDataType", "-json"],
+                token,
+            ),
         )
         .await
         .map_err(|_| "system_profiler timed out while refreshing installed apps".to_string())?
@@ -1451,11 +1453,7 @@ impl FreshAppInventory {
             for app_path in sp_paths {
                 if seen_bundles.insert(app_path.clone()) {
                     if let Some(bid) = crate::scan::apps::read_bundle_id(&app_path) {
-                        extra_installed.push((
-                            bid.to_ascii_lowercase(),
-                            app_path,
-                            "installed at",
-                        ));
+                        extra_installed.push((bid.to_ascii_lowercase(), app_path, "installed at"));
                     }
                 }
             }
@@ -1500,10 +1498,7 @@ impl FreshAppInventory {
 
         for (installed_id, app_path, verb) in &self.installed {
             if is_dotted_prefix_either(&cand, installed_id) {
-                return Err(format!(
-                    "{installed_id} is {verb} {}",
-                    app_path.display()
-                ));
+                return Err(format!("{installed_id} is {verb} {}", app_path.display()));
             }
             if let Some(ref vendor) = cand_vendor {
                 if vendor_prefix(installed_id).as_deref() == Some(vendor.as_str()) {

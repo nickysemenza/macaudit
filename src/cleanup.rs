@@ -2064,8 +2064,16 @@ mod tests {
             &CancellationToken::new(),
         )
         .await;
-        assert_eq!(r1.refused.len(), 1, "expected refusal for ~/Applications app");
-        assert!(r1.refused[0].reason.contains("installed"), "{}", r1.refused[0].reason);
+        assert_eq!(
+            r1.refused.len(),
+            1,
+            "expected refusal for ~/Applications app"
+        );
+        assert!(
+            r1.refused[0].reason.contains("installed"),
+            "{}",
+            r1.refused[0].reason
+        );
 
         // 2. App under ~/Applications/Setapp -> refused.
         let setapp_app = home.join("Applications/Setapp/SetApp.app");
@@ -2097,7 +2105,11 @@ mod tests {
             &CancellationToken::new(),
         )
         .await;
-        assert_eq!(r3.refused.len(), 1, "expected refusal for nested helper app");
+        assert_eq!(
+            r3.refused.len(),
+            1,
+            "expected refusal for nested helper app"
+        );
 
         // 4. Running process outside standard app folders -> refused.
         let running_app = home.join("Downloads/Running.app");
@@ -2128,7 +2140,11 @@ mod tests {
         let q5 = usage::spotlight_query("com.example.trulygone");
         let mock5 = MockCommandRunner::new()
             .on("lsof", &lsof_refs, "p1\nf0\nn/dev/null\n")
-            .on("mdfind", &[&finder_q], "/System/Library/CoreServices/Finder.app\n")
+            .on(
+                "mdfind",
+                &[&finder_q],
+                "/System/Library/CoreServices/Finder.app\n",
+            )
             .on("mdfind", &[&q5], "")
             .on("ps", &["-axo", "comm="], "/sbin/launchd\n")
             .on("launchctl", &["list"], "PID\tStatus\tLabel\n")
@@ -2145,7 +2161,11 @@ mod tests {
             &CancellationToken::new(),
         )
         .await;
-        assert_eq!(r5.refused.len(), 1, "expected fail-closed refusal when system_profiler fails");
+        assert_eq!(
+            r5.refused.len(),
+            1,
+            "expected fail-closed refusal when system_profiler fails"
+        );
     }
 
     #[tokio::test]
@@ -2251,8 +2271,7 @@ mod tests {
         std::fs::write(&runtime_exe, "#!/bin/sh\n").unwrap();
         {
             use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&runtime_exe, std::fs::Permissions::from_mode(0o755))
-                .unwrap();
+            std::fs::set_permissions(&runtime_exe, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
 
         let f0 = Finding::new(FindingKind::GlobalTool, "00-trigger", "00-trigger")
@@ -2275,34 +2294,49 @@ mod tests {
         let f1 = Finding::new(FindingKind::CacheDir, "01-open", "01-open")
             .path(open_dir.clone())
             .remedy(
-                Remedy::new("Trash", RemedyCommand::Trash { path: open_dir.clone() })
-                    .destructive()
-                    .guard(Guard::IdlePath {
+                Remedy::new(
+                    "Trash",
+                    RemedyCommand::Trash {
                         path: open_dir.clone(),
-                        min_idle_secs: 0,
-                        bundle_id: None,
-                    }),
+                    },
+                )
+                .destructive()
+                .guard(Guard::IdlePath {
+                    path: open_dir.clone(),
+                    min_idle_secs: 0,
+                    bundle_id: None,
+                }),
             );
         let f2 = Finding::new(FindingKind::CacheDir, "02-git", "02-git")
             .path(git_dir.clone())
             .remedy(
-                Remedy::new("Trash", RemedyCommand::Trash { path: git_dir.clone() })
-                    .destructive()
-                    .guard(Guard::IdlePath {
+                Remedy::new(
+                    "Trash",
+                    RemedyCommand::Trash {
                         path: git_dir.clone(),
-                        min_idle_secs: 0,
-                        bundle_id: None,
-                    }),
+                    },
+                )
+                .destructive()
+                .guard(Guard::IdlePath {
+                    path: git_dir.clone(),
+                    min_idle_secs: 0,
+                    bundle_id: None,
+                }),
             );
         let f3 = Finding::new(FindingKind::BrokenLink, "03-broken", "03-broken")
             .path(broken_link.clone())
             .remedy(
-                Remedy::new("Trash", RemedyCommand::Trash { path: broken_link.clone() })
-                    .destructive()
-                    .guard(Guard::BrokenLink {
+                Remedy::new(
+                    "Trash",
+                    RemedyCommand::Trash {
                         path: broken_link.clone(),
-                        expected_target: broken_target.clone(),
-                    }),
+                    },
+                )
+                .destructive()
+                .guard(Guard::BrokenLink {
+                    path: broken_link.clone(),
+                    expected_target: broken_target.clone(),
+                }),
             );
         let f4 = Finding::new(FindingKind::GlobalTool, "04-launcher", "04-launcher")
             .path(launcher_link.clone())
@@ -2324,12 +2358,17 @@ mod tests {
         let f5 = Finding::new(FindingKind::CacheDir, "05-runtime", "05-runtime")
             .path(runtime_root.clone())
             .remedy(
-                Remedy::new("Trash", RemedyCommand::Trash { path: runtime_root.clone() })
-                    .destructive()
-                    .guard(Guard::UnusedRuntime {
-                        root: runtime_root.clone(),
-                        command: "bun".into(),
-                    }),
+                Remedy::new(
+                    "Trash",
+                    RemedyCommand::Trash {
+                        path: runtime_root.clone(),
+                    },
+                )
+                .destructive()
+                .guard(Guard::UnusedRuntime {
+                    root: runtime_root.clone(),
+                    command: "bun".into(),
+                }),
             );
 
         let all = [f0, f1, f2, f3, f4, f5];
@@ -2374,7 +2413,11 @@ mod tests {
         let report =
             run_confirmed_batch(confirmed, current, deps, tx, CancellationToken::new()).await;
 
-        assert_eq!(report.executed.len(), 1, "only trigger action should execute: {report:?}");
+        assert_eq!(
+            report.executed.len(),
+            1,
+            "only trigger action should execute: {report:?}"
+        );
         assert_eq!(
             report.refused.len(),
             5,
@@ -2387,14 +2430,26 @@ mod tests {
             "none of the five guarded targets may be trashed"
         );
         let reasons: Vec<&str> = report.refused.iter().map(|r| r.reason.as_str()).collect();
-        assert!(reasons.iter().any(|r| r.contains("running process")), "{reasons:?}");
-        assert!(reasons.iter().any(|r| r.contains("Git checkout")), "{reasons:?}");
         assert!(
-            reasons.iter().filter(|r| r.contains("exists again")).count() >= 2,
+            reasons.iter().any(|r| r.contains("running process")),
             "{reasons:?}"
         );
         assert!(
-            reasons.iter().any(|r| r.contains("runs this copy") || r.contains("PATH")),
+            reasons.iter().any(|r| r.contains("Git checkout")),
+            "{reasons:?}"
+        );
+        assert!(
+            reasons
+                .iter()
+                .filter(|r| r.contains("exists again"))
+                .count()
+                >= 2,
+            "{reasons:?}"
+        );
+        assert!(
+            reasons
+                .iter()
+                .any(|r| r.contains("runs this copy") || r.contains("PATH")),
             "{reasons:?}"
         );
         assert!(

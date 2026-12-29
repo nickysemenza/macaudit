@@ -144,10 +144,7 @@ fn classify_shell_name(name: &str) -> Option<&'static str> {
         if name == family {
             return Some(family);
         }
-        if let Some(rest) = name
-            .strip_prefix(family)
-            .and_then(|s| s.strip_prefix('-'))
-        {
+        if let Some(rest) = name.strip_prefix(family).and_then(|s| s.strip_prefix('-')) {
             if rest.chars().next().is_some_and(|c| c.is_ascii_digit()) {
                 return Some(family);
             }
@@ -164,13 +161,11 @@ fn shell_family(path: &Path) -> Option<&'static str> {
     {
         return Some(fam);
     }
-    std::fs::canonicalize(path)
-        .ok()
-        .and_then(|real| {
-            real.file_name()
-                .and_then(|n| n.to_str())
-                .and_then(classify_shell_name)
-        })
+    std::fs::canonicalize(path).ok().and_then(|real| {
+        real.file_name()
+            .and_then(|n| n.to_str())
+            .and_then(classify_shell_name)
+    })
 }
 
 fn account_login_shell() -> Option<PathBuf> {
@@ -468,7 +463,11 @@ mod tests {
         let mut mock = MockCommandRunner::new();
         for (shell, prog, out) in [
             ("bash", &sys_bash, "\n__MACAUDIT_PATH__/sys-only:/usr/bin\n"),
-            ("bash", &brew_bash, "\n__MACAUDIT_PATH__/brew-only:/usr/bin\n"),
+            (
+                "bash",
+                &brew_bash,
+                "\n__MACAUDIT_PATH__/brew-only:/usr/bin\n",
+            ),
             ("zsh", &sys_zsh, "\n__MACAUDIT_PATH__/zsh-only:/usr/bin\n"),
         ] {
             for mode in ProbeMode::ALL {

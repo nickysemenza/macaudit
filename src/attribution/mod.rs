@@ -585,7 +585,11 @@ mod tests {
         let app_q = usage::spotlight_query("com.example.unindexed");
         let mock = MockCommandRunner::new()
             .on("lsof", &lsof_refs, "p1\nf0\nn/dev/null\n")
-            .on("mdfind", &[&finder_q], "/System/Library/CoreServices/Finder.app\n")
+            .on(
+                "mdfind",
+                &[&finder_q],
+                "/System/Library/CoreServices/Finder.app\n",
+            )
             .on("mdfind", &[&app_q], "");
 
         let (tx, mut rx) = tokio::sync::mpsc::channel(64);

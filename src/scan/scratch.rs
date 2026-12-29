@@ -1306,12 +1306,17 @@ mod tests {
         let sock_dir = with_sock.join("nested");
         std::fs::create_dir_all(&sock_dir).unwrap();
         {
-            let _listener = std::os::unix::net::UnixListener::bind(sock_dir.join("s.sock")).unwrap();
+            let _listener =
+                std::os::unix::net::UnixListener::bind(sock_dir.join("s.sock")).unwrap();
         }
 
         let with_git = tmp.path().join("big-with-upper-git");
         write_bytes(&with_git.join("blob.bin"), 51 * 1024 * 1024);
-        std::fs::write(with_git.join(".GIT"), "gitdir: /somewhere/.git/worktrees/wt\n").unwrap();
+        std::fs::write(
+            with_git.join(".GIT"),
+            "gitdir: /somewhere/.git/worktrees/wt\n",
+        )
+        .unwrap();
 
         let findings = scan_roots_with_idle(
             &[tmp.path().to_path_buf()],

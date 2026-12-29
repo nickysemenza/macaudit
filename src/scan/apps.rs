@@ -74,10 +74,27 @@ pub fn is_inventory_error(finding: &Finding) -> bool {
             || finding.path.is_none())
 }
 
-/// Read `CFBundleIdentifier` from `<app_bundle>/Contents/Info.plist`.
+/// Where a bundle keeps its `Info.plist`: `Contents/` for Mac apps, or
+/// `Wrapper/<Name>.app/` for iPhone and iPad apps installed on a Mac.
+fn info_plist_path(app_bundle: &Path) -> PathBuf {
+    let mac = app_bundle.join("Contents/Info.plist");
+    if mac.exists() {
+        return mac;
+    }
+    std::fs::read_dir(app_bundle.join("Wrapper"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "app"))
+        .map(|path| path.join("Info.plist"))
+        .find(|path| path.is_file())
+        .unwrap_or(mac)
+}
+
+/// Read an app bundle's `CFBundleIdentifier`.
 pub fn read_bundle_id(app_bundle: &Path) -> Option<String> {
-    let plist_path = app_bundle.join("Contents/Info.plist");
-    let value = plist::Value::from_file(&plist_path).ok()?;
+    let value = plist::Value::from_file(info_plist_path(app_bundle)).ok()?;
     let dict = value.as_dictionary()?;
     dict.get("CFBundleIdentifier")
         .and_then(|v| v.as_string())
@@ -204,7 +221,7 @@ fn bundle_meta(raw: &RawApp) -> BundleMeta {
     let Some(path) = raw.path.as_ref() else {
         return BundleMeta::default();
     };
-    let plist_path = std::path::Path::new(path).join("Contents/Info.plist");
+    let plist_path = info_plist_path(Path::new(path));
     let Ok(value) = plist::Value::from_file(&plist_path) else {
         return BundleMeta::default();
     };
@@ -628,6 +645,20 @@ mod tests {
             }
         }
         assert_eq!(findings.len(), 1);
+    }
+
+    #[test]
+    fn iphone_apps_on_a_mac_have_a_bundle_id() {
+        let tmp = tempfile::tempdir().unwrap();
+        let app = tmp.path().join("Phone.app");
+        let inner = app.join("Wrapper/Phone.app");
+        std::fs::create_dir_all(&inner).unwrap();
+        let mut info = plist::Dictionary::new();
+        info.insert("CFBundleIdentifier".into(), "com.example.phone".into());
+        plist::Value::Dictionary(info)
+            .to_file_binary(inner.join("Info.plist"))
+            .unwrap();
+        assert_eq!(read_bundle_id(&app).as_deref(), Some("com.example.phone"));
     }
 
     #[tokio::test]

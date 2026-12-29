@@ -301,9 +301,7 @@ pub fn verify_broken_link(
     match inspect_broken_target(path, volumes_root) {
         BrokenTarget::MissingLocal(_) => Ok(()),
         BrokenTarget::Exists => Err("the link's target exists again".into()),
-        BrokenTarget::UnmountedVolume(vol) => {
-            Err(format!("target volume {vol} is not mounted"))
-        }
+        BrokenTarget::UnmountedVolume(vol) => Err(format!("target volume {vol} is not mounted")),
         BrokenTarget::NetworkOrAutofs(desc) => Err(format!(
             "target is on a network or automounted path ({desc})"
         )),
@@ -366,8 +364,18 @@ fn known_network_or_autofs_prefix(path: &Path) -> Option<&'static str> {
 /// mount point (different `st_dev` from `volumes_root`). An absent directory
 /// or a leftover empty directory on the same device counts as unmounted.
 fn check_volume_mount(missing: &Path, volumes_root: &Path) -> Option<BrokenTarget> {
-    let rest = missing.strip_prefix(volumes_root).ok()?;
-    let Component::Normal(vol) = rest.components().next()? else {
+    // Boot volumes usually ignore case, so `/volumes/x` is a volume path too.
+    let mut rest = missing.components();
+    for want in volumes_root.components() {
+        if !rest
+            .next()?
+            .as_os_str()
+            .eq_ignore_ascii_case(want.as_os_str())
+        {
+            return None;
+        }
+    }
+    let Component::Normal(vol) = rest.next()? else {
         return None;
     };
     let vol_name = vol.to_string_lossy().into_owned();
@@ -864,6 +872,17 @@ mod tests {
             &|| false,
         );
         assert!(findings.is_empty());
+    }
+
+    #[test]
+    fn volume_paths_match_in_any_case() {
+        let tmp = tempfile::tempdir().unwrap();
+        let link = tmp.path().join("tool");
+        std::os::unix::fs::symlink("/volumes/MacauditNotMounted/tool", &link).unwrap();
+        assert_eq!(
+            inspect_broken_target(&link, Path::new("/Volumes")),
+            BrokenTarget::UnmountedVolume("MacauditNotMounted".into())
+        );
     }
 
     #[test]

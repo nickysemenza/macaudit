@@ -1042,9 +1042,7 @@ end
         let q = fish_quote(tricky);
         assert_eq!(
             run_case(
-                &format!(
-                    "set -U fish_user_paths /u1 {q} /u2; set -g fish_user_paths /g1 {q} /g2"
-                ),
+                &format!("set -U fish_user_paths /u1 {q} /u2; set -g fish_user_paths /g1 {q} /g2"),
                 tricky
             ),
             ("/g1|/g2".into(), "/u1|/u2".into())

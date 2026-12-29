@@ -684,8 +684,7 @@ mod tests {
         {
             let _listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
         }
-        let err = check_idle(&sock_root, Duration::ZERO, &InUse::default(), &|| false)
-            .unwrap_err();
+        let err = check_idle(&sock_root, Duration::ZERO, &InUse::default(), &|| false).unwrap_err();
         assert!(err.contains("socket") || err.contains("FIFO"), "{err}");
 
         let fifo_root = tmp.path().join("with-fifo");
@@ -694,8 +693,7 @@ mod tests {
         let fifo = fifo_sub.join("pipe.fifo");
         let c_fifo = CString::new(fifo.as_os_str().as_bytes()).unwrap();
         assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
-        let err = check_idle(&fifo_root, Duration::ZERO, &InUse::default(), &|| false)
-            .unwrap_err();
+        let err = check_idle(&fifo_root, Duration::ZERO, &InUse::default(), &|| false).unwrap_err();
         assert!(err.contains("socket") || err.contains("FIFO"), "{err}");
     }
 
