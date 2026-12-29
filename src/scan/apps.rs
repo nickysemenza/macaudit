@@ -12,6 +12,8 @@
 //! ScanCtx, CommandRunner, Config, Paths). Send Progress/Finding only. Touch
 //! only this file and tests/fixtures/apps/.
 
+use std::path::{Path, PathBuf};
+
 use async_trait::async_trait;
 use serde::Deserialize;
 use serde_json::json;
@@ -56,8 +58,50 @@ impl AnySignedBy {
 
 #[derive(Debug, Deserialize)]
 struct SpRoot {
-    #[serde(rename = "SPApplicationsDataType", default)]
+    #[serde(rename = "SPApplicationsDataType")]
     apps: Vec<RawApp>,
+}
+
+/// True when a `ScannerId::Apps` finding records a failed, malformed, or empty
+/// `system_profiler` app inventory rather than a real installed application.
+pub fn is_inventory_error(finding: &Finding) -> bool {
+    finding.kind == FindingKind::App
+        && (finding
+            .meta
+            .get("inventory_error")
+            .and_then(|v| v.as_bool())
+            == Some(true)
+            || finding.path.is_none())
+}
+
+/// Read `CFBundleIdentifier` from `<app_bundle>/Contents/Info.plist`.
+pub fn read_bundle_id(app_bundle: &Path) -> Option<String> {
+    let plist_path = app_bundle.join("Contents/Info.plist");
+    let value = plist::Value::from_file(&plist_path).ok()?;
+    let dict = value.as_dictionary()?;
+    dict.get("CFBundleIdentifier")
+        .and_then(|v| v.as_string())
+        .map(str::to_string)
+}
+
+/// Parse `system_profiler SPApplicationsDataType -json` stdout into app bundle
+/// paths. Fails closed on malformed JSON, a missing `SPApplicationsDataType`
+/// array, or an empty inventory.
+pub fn parse_sp_applications(stdout: &str) -> Result<Vec<PathBuf>, String> {
+    let parsed: SpRoot = serde_json::from_str(stdout)
+        .map_err(|e| format!("failed to parse system_profiler output: {e}"))?;
+    if parsed.apps.is_empty() {
+        return Err("system_profiler returned an empty application list".into());
+    }
+    Ok(parsed
+        .apps
+        .into_iter()
+        .map(|raw| {
+            raw.path
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from(format!("/Applications/{}.app", raw.name)))
+        })
+        .collect())
 }
 
 /// App classification bucket (spec §3.1).
@@ -204,7 +248,11 @@ impl Scanner for AppsScanner {
                     "system_profiler failed",
                 )
                 .detail(out.stderr_str().trim().to_string())
-                .severity(Severity::Attention),
+                .severity(Severity::Attention)
+                .meta(json!({
+                    "inventory_error": true,
+                    "error_kind": "command_failed",
+                })),
             )
             .await;
             return Ok(());
@@ -220,12 +268,34 @@ impl Scanner for AppsScanner {
                         "Failed to parse system_profiler output",
                     )
                     .detail(e.to_string())
-                    .severity(Severity::Attention),
+                    .severity(Severity::Attention)
+                    .meta(json!({
+                        "inventory_error": true,
+                        "error_kind": "parse_error",
+                    })),
                 )
                 .await;
                 return Ok(());
             }
         };
+
+        if parsed.apps.is_empty() {
+            ctx.emit(
+                Finding::new(
+                    FindingKind::App,
+                    "system_profiler-empty",
+                    "system_profiler returned no applications",
+                )
+                .detail("SPApplicationsDataType was empty; app inventory cannot be trusted")
+                .severity(Severity::Attention)
+                .meta(json!({
+                    "inventory_error": true,
+                    "error_kind": "empty",
+                })),
+            )
+            .await;
+            return Ok(());
+        }
 
         let total = parsed.apps.len() as u64;
         // Apple Silicon detection: the simplest reliable signal is `uname -m`
@@ -558,5 +628,42 @@ mod tests {
             }
         }
         assert_eq!(findings.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn malformed_missing_key_and_empty_inventory_emit_error_finding() {
+        for payload in ["{}", r#"{"SPApplicationsDataType": []}"#, "not-json"] {
+            let (tx, mut rx) = tokio::sync::mpsc::channel(256);
+            let mock = MockCommandRunner::new().on(
+                "system_profiler",
+                &["SPApplicationsDataType", "-json"],
+                payload,
+            );
+            let ctx = ScanCtx {
+                tx,
+                token: tokio_util::sync::CancellationToken::new(),
+                gen: 1,
+                config: std::sync::Arc::new(crate::config::Config::default()),
+                paths: std::sync::Arc::new(crate::config::Paths::from_home("/tmp/fh")),
+                runner: std::sync::Arc::new(mock),
+                current: ScannerId::Apps,
+                repo_tx: None,
+                repo_rx: None,
+                fs_discovery_only: false,
+            };
+            AppsScanner.scan(ctx).await.unwrap();
+            let mut findings = vec![];
+            while let Ok(ev) = rx.try_recv() {
+                if let ScanEvent::Finding { finding, .. } = ev {
+                    findings.push(*finding);
+                }
+            }
+            assert_eq!(findings.len(), 1, "payload={payload}: {findings:?}");
+            assert_eq!(
+                findings[0].meta["inventory_error"], true,
+                "payload={payload}: {:?}",
+                findings[0]
+            );
+        }
     }
 }

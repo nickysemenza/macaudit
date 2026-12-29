@@ -327,13 +327,13 @@ pub(crate) fn fish_quote(s: &str) -> String {
     out
 }
 
-/// Fish command that removes every occurrence of `entry` from universal
-/// `fish_user_paths` without touching other entries or editing any config file.
-/// The session's global copy goes first: it hides the universal one, so its
-/// indexes would erase the wrong entries and the loop would never end.
+/// Fish command that removes every occurrence of `entry` from every scope
+/// where `fish_user_paths` exists (global and universal), keeping all other
+/// entries in order and never hanging even when a global copy shadows the
+/// universal variable.
 pub(crate) fn fish_remove_user_path_cmd(entry: &str) -> String {
     format!(
-        "set -e -g fish_user_paths; while set -l i (contains -i -- {} $fish_user_paths); set -e -U fish_user_paths[$i]; end",
+        "begin; set -l p {}; set -l g; set -l had_g 0; if set -qg fish_user_paths; set had_g 1; set g $fish_user_paths; set -e -g fish_user_paths; end; if set -qU fish_user_paths; while set -l i (contains -i -- $p $fish_user_paths); set -e -U fish_user_paths[$i]; end; end; if test $had_g -eq 1; while set -l i (contains -i -- $p $g); set -e g[$i]; end; if set -q g[1]; set -g fish_user_paths $g; end; end; end",
         fish_quote(entry)
     )
 }
@@ -380,15 +380,21 @@ async fn scan_path_with(ctx: &ScanCtx, sp: &ShellPath, probes: &ShellProbes, etc
         let err = probe.error.as_deref().unwrap_or("probe failed");
         let key = format!(
             "__shell_probe_failed__:{}:{}",
-            probe.shell,
+            probe.program.display(),
             probe.mode.label()
         );
+        let program_str = probe.program.display().to_string();
+        let detail = if label.starts_with(&program_str) {
+            format!("{label} — {err}")
+        } else {
+            format!("{label} ({program_str}) — {err}")
+        };
         let finding = Finding::new(
             FindingKind::PathEntry,
             &key,
             format!("{label} probe failed"),
         )
-        .detail(format!("{label} ({}) — {err}", probe.program.display()))
+        .detail(detail)
         .severity(Severity::Attention)
         .provenance("shell probe (/usr/bin/env -i)")
         .meta(json!({
@@ -809,10 +815,8 @@ SETUVAR --export fish_user_paths:/opt/homebrew/opt/rustup/bin\\x1e/Users/dev/\\x
         let RemedyCommand::CopyToClipboard { text } = &f.remedies[0].command else {
             panic!("expected CopyToClipboard remedy");
         };
-        assert_eq!(
-            text,
-            r"set -e -g fish_user_paths; while set -l i (contains -i -- '/Applications/It\'s Gone\\App.app/Contents/MacOS' $fish_user_paths); set -e -U fish_user_paths[$i]; end"
-        );
+        assert_eq!(text, &fish_remove_user_path_cmd(uninstalled));
+        assert!(text.contains(r"'/Applications/It\'s Gone\\App.app/Contents/MacOS'"));
     }
 
     #[tokio::test]
@@ -939,5 +943,111 @@ SETUVAR --export fish_user_paths:/opt/homebrew/opt/rustup/bin\\x1e/Users/dev/\\x
             .iter()
             .filter(|f| f.kind == FindingKind::PathEntry && f.meta.get("entry").is_some())
             .all(|f| f.meta.get("shells").is_some() && f.meta.get("sources").is_some()));
+    }
+
+    #[test]
+    fn fish_removal_command_preserves_other_entries_in_both_scopes_in_real_fish() {
+        let Some(fish) = ["/opt/homebrew/bin/fish", "/usr/local/bin/fish"]
+            .into_iter()
+            .map(PathBuf::from)
+            .find(|p| p.is_file())
+        else {
+            return;
+        };
+
+        let run_case = |setup: &str, target: &str| -> (String, String) {
+            let tmp = tempfile::tempdir().unwrap();
+            let xdg_cfg = tmp.path().join("xdg_config");
+            let xdg_data = tmp.path().join("xdg_data");
+            let cmd = fish_remove_user_path_cmd(target);
+            let inspect = r#"
+if set -qg fish_user_paths
+    printf 'G:%s\n' (string join '|' -- $fish_user_paths)
+    set -e -g fish_user_paths
+else
+    printf 'G:UNSET\n'
+end
+if set -qU fish_user_paths
+    printf 'U:%s\n' (string join '|' -- $fish_user_paths)
+else
+    printf 'U:UNSET\n'
+end
+"#;
+            let script = format!("{setup}\n{cmd}\n{inspect}");
+            let out = std::process::Command::new(&fish)
+                .arg("-c")
+                .arg(&script)
+                .env_clear()
+                .env("HOME", tmp.path())
+                .env("XDG_CONFIG_HOME", &xdg_cfg)
+                .env("XDG_DATA_HOME", &xdg_data)
+                .env("PATH", "/usr/bin:/bin:/opt/homebrew/bin")
+                .env("TERM", "dumb")
+                .output()
+                .expect("run fish");
+            assert!(
+                out.status.success(),
+                "fish failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let mut g = String::new();
+            let mut u = String::new();
+            for line in stdout.lines() {
+                if let Some(rest) = line.strip_prefix("G:") {
+                    g = rest.to_string();
+                } else if let Some(rest) = line.strip_prefix("U:") {
+                    u = rest.to_string();
+                }
+            }
+            (g, u)
+        };
+
+        // 1. Only universal
+        assert_eq!(
+            run_case("set -U fish_user_paths /a /bad /b /bad /c", "/bad"),
+            ("UNSET".into(), "/a|/b|/c".into())
+        );
+        // 2. Only global
+        assert_eq!(
+            run_case("set -g fish_user_paths /g1 /bad /g2", "/bad"),
+            ("/g1|/g2".into(), "UNSET".into())
+        );
+        // 3. Both scopes contain target
+        assert_eq!(
+            run_case(
+                "set -U fish_user_paths /u1 /bad /u2; set -g fish_user_paths /g1 /bad /g2",
+                "/bad"
+            ),
+            ("/g1|/g2".into(), "/u1|/u2".into())
+        );
+        // 4. Both scopes, global does NOT contain target (must keep global intact!)
+        assert_eq!(
+            run_case(
+                "set -U fish_user_paths /u1 /bad /u2; set -g fish_user_paths /global-only /g2",
+                "/bad"
+            ),
+            ("/global-only|/g2".into(), "/u1|/u2".into())
+        );
+        // 5. Entry absent in both scopes
+        assert_eq!(
+            run_case(
+                "set -U fish_user_paths /u1 /u2; set -g fish_user_paths /g1 /g2",
+                "/missing"
+            ),
+            ("/g1|/g2".into(), "/u1|/u2".into())
+        );
+        // 6. Path with spaces, single quotes, and backslashes
+        let tricky = "/Applications/It's Gone\\App 1.app/Contents/MacOS";
+        let q = fish_quote(tricky);
+        assert_eq!(
+            run_case(
+                &format!(
+                    "set -U fish_user_paths /u1 {q} /u2; set -g fish_user_paths /g1 {q} /g2"
+                ),
+                tricky
+            ),
+            ("/g1|/g2".into(), "/u1|/u2".into())
+        );
     }
 }

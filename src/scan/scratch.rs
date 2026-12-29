@@ -1296,4 +1296,44 @@ mod tests {
         assert_eq!(row.meta["externally_linked_bytes"], bytes);
         assert_eq!(row.remedies[0].reclaims_bytes, Some(0));
     }
+
+    #[test]
+    fn nested_socket_and_case_insensitive_git_stay_review_only() {
+        let tmp = tempfile::tempdir().unwrap();
+
+        let with_sock = tmp.path().join("big-with-sock");
+        write_bytes(&with_sock.join("blob.bin"), 51 * 1024 * 1024);
+        let sock_dir = with_sock.join("nested");
+        std::fs::create_dir_all(&sock_dir).unwrap();
+        {
+            let _listener = std::os::unix::net::UnixListener::bind(sock_dir.join("s.sock")).unwrap();
+        }
+
+        let with_git = tmp.path().join("big-with-upper-git");
+        write_bytes(&with_git.join("blob.bin"), 51 * 1024 * 1024);
+        std::fs::write(with_git.join(".GIT"), "gitdir: /somewhere/.git/worktrees/wt\n").unwrap();
+
+        let findings = scan_roots_with_idle(
+            &[tmp.path().to_path_buf()],
+            &Ok(InUse::default()),
+            Duration::ZERO,
+            &|| false,
+        );
+        for (p, want) in [(&with_sock, "socket"), (&with_git, "Git checkout")] {
+            let row = findings
+                .iter()
+                .find(|f| f.path.as_deref() == Some(p.as_path()))
+                .expect("review row");
+            assert_eq!(row.severity, Severity::Info);
+            assert!(
+                row.meta["kept_because"].as_str().unwrap().contains(want),
+                "{:?}",
+                row.meta["kept_because"]
+            );
+            assert!(row
+                .remedies
+                .iter()
+                .all(|r| !matches!(r.command, RemedyCommand::Trash { .. })));
+        }
+    }
 }

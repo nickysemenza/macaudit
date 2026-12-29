@@ -9,6 +9,10 @@
 //! A probe that fails is reported as failed, never as an empty `PATH`:
 //! callers that offer a removal must require [`ShellProbes::complete`].
 
+use std::collections::{HashMap, HashSet};
+use std::ffi::{CStr, OsStr};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -26,19 +30,23 @@ pub const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 pub const BASE_PATH: &str = "/usr/bin:/bin:/usr/sbin:/sbin";
 const MARKER: &str = "__MACAUDIT_PATH__";
 
-/// Shells probed, with where each may live. The first existing path wins.
-const SHELLS: &[(&str, &[&str])] = &[
-    (
-        "fish",
-        &[
-            "/opt/homebrew/bin/fish",
-            "/usr/local/bin/fish",
-            "/run/current-system/sw/bin/fish",
-        ],
-    ),
-    ("zsh", &["/bin/zsh"]),
-    ("bash", &["/bin/bash"]),
+/// Standard and Homebrew/Nix locations checked in addition to the account's
+/// login shell, `/etc/shells`, and inherited `$PATH`.
+const STANDARD_SHELL_PATHS: &[&str] = &[
+    "/bin/zsh",
+    "/bin/bash",
+    "/opt/homebrew/bin/fish",
+    "/usr/local/bin/fish",
+    "/run/current-system/sw/bin/fish",
+    "/opt/homebrew/bin/zsh",
+    "/usr/local/bin/zsh",
+    "/run/current-system/sw/bin/zsh",
+    "/opt/homebrew/bin/bash",
+    "/usr/local/bin/bash",
+    "/run/current-system/sw/bin/bash",
 ];
+
+const SUPPORTED_SHELLS: &[&str] = &["fish", "zsh", "bash"];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -131,18 +139,129 @@ impl ShellProbes {
     }
 }
 
-/// The shells present on this Mac.
-pub fn installed_shells() -> Vec<(&'static str, PathBuf)> {
-    SHELLS
-        .iter()
-        .filter_map(|(name, places)| {
-            places
-                .iter()
-                .map(PathBuf::from)
-                .find(|p| p.is_file())
-                .map(|p| (*name, p))
+fn classify_shell_name(name: &str) -> Option<&'static str> {
+    for &family in SUPPORTED_SHELLS {
+        if name == family {
+            return Some(family);
+        }
+        if let Some(rest) = name
+            .strip_prefix(family)
+            .and_then(|s| s.strip_prefix('-'))
+        {
+            if rest.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+                return Some(family);
+            }
+        }
+    }
+    None
+}
+
+fn shell_family(path: &Path) -> Option<&'static str> {
+    if let Some(fam) = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .and_then(classify_shell_name)
+    {
+        return Some(fam);
+    }
+    std::fs::canonicalize(path)
+        .ok()
+        .and_then(|real| {
+            real.file_name()
+                .and_then(|n| n.to_str())
+                .and_then(classify_shell_name)
         })
+}
+
+fn account_login_shell() -> Option<PathBuf> {
+    let pw = unsafe { libc::getpwuid(libc::getuid()) };
+    if pw.is_null() {
+        return None;
+    }
+    let raw = unsafe { (*pw).pw_shell };
+    if raw.is_null() {
+        return None;
+    }
+    let bytes = unsafe { CStr::from_ptr(raw) }.to_bytes();
+    if bytes.is_empty() {
+        return None;
+    }
+    Some(PathBuf::from(OsStr::from_bytes(bytes)))
+}
+
+fn read_etc_shells(etc_shells: &Path) -> Vec<PathBuf> {
+    let Ok(text) = std::fs::read_to_string(etc_shells) else {
+        return Vec::new();
+    };
+    text.lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .map(PathBuf::from)
         .collect()
+}
+
+fn discover_shells(
+    login_shells: &[PathBuf],
+    etc_shells: &Path,
+    path_env: Option<&OsStr>,
+    standard_paths: &[PathBuf],
+) -> Vec<(&'static str, PathBuf)> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    candidates.extend(login_shells.iter().cloned());
+    candidates.extend(read_etc_shells(etc_shells));
+    candidates.extend(standard_paths.iter().cloned());
+    if let Some(raw_path) = path_env {
+        for dir in std::env::split_paths(raw_path) {
+            if dir.as_os_str().is_empty() {
+                continue;
+            }
+            for &name in SUPPORTED_SHELLS {
+                candidates.push(dir.join(name));
+            }
+        }
+    }
+
+    let mut seen_phys: HashSet<(u64, u64)> = HashSet::new();
+    let mut out = Vec::new();
+    for candidate in candidates {
+        let Some(family) = shell_family(&candidate) else {
+            continue;
+        };
+        let Ok(meta) = std::fs::metadata(&candidate) else {
+            continue;
+        };
+        if !meta.is_file() || meta.permissions().mode() & 0o111 == 0 {
+            continue;
+        }
+        if seen_phys.insert((meta.dev(), meta.ino())) {
+            out.push((family, candidate));
+        }
+    }
+    out
+}
+
+/// Every installed `fish`, `zsh`, and `bash` copy on this Mac that a user
+/// could log in with or an agent could spawn, deduplicated by physical file.
+/// Other shells (such as `nu` and `tcsh`) are ignored.
+pub fn installed_shells() -> Vec<(&'static str, PathBuf)> {
+    let mut login_shells = Vec::new();
+    if let Some(pw_shell) = account_login_shell() {
+        login_shells.push(pw_shell);
+    }
+    if let Some(env_shell) = std::env::var_os("SHELL") {
+        let p = PathBuf::from(env_shell);
+        if !p.as_os_str().is_empty() && !login_shells.contains(&p) {
+            login_shells.push(p);
+        }
+    }
+    let standard: Vec<PathBuf> = STANDARD_SHELL_PATHS.iter().map(PathBuf::from).collect();
+    let path_env = std::env::var_os("PATH");
+    discover_shells(
+        &login_shells,
+        Path::new("/etc/shells"),
+        path_env.as_deref(),
+        &standard,
+    )
 }
 
 /// Arguments for `/usr/bin/env` that run one probe.
@@ -179,17 +298,29 @@ fn parse(stdout: &str) -> Option<Vec<PathBuf>> {
 }
 
 /// Probe `shells` in every mode, in parallel, each under `PROBE_TIMEOUT`.
+/// When two or more copies of the same shell family are probed, each probe's
+/// `shell` display label uses its path so labels stay short and distinct.
 pub async fn probe_shells(
     runner: &Arc<dyn CommandRunner>,
     home: &Path,
     shells: &[(&'static str, PathBuf)],
     token: &CancellationToken,
 ) -> ShellProbes {
+    let mut counts: HashMap<&str, usize> = HashMap::new();
+    for (shell, _) in shells {
+        *counts.entry(*shell).or_insert(0) += 1;
+    }
+
     let mut jobs = Vec::new();
     for (shell, program) in shells {
+        let display_shell = if counts.get(shell).copied().unwrap_or(0) > 1 {
+            program.display().to_string()
+        } else {
+            (*shell).to_string()
+        };
         for mode in ProbeMode::ALL {
             let (runner, token) = (runner.clone(), token.clone());
-            let (shell, program) = (*shell, program.clone());
+            let (shell, program, display_shell) = (*shell, program.clone(), display_shell.clone());
             let args = probe_args(home, shell, &program, mode);
             jobs.push(tokio::spawn(async move {
                 let (path, error) = match run_probe(runner.as_ref(), &args, &token).await {
@@ -197,7 +328,7 @@ pub async fn probe_shells(
                     Err(error) => (None, Some(error)),
                 };
                 ShellProbe {
-                    shell: shell.to_string(),
+                    shell: display_shell,
                     program,
                     mode,
                     path,
@@ -325,5 +456,104 @@ mod tests {
             .await
             .unwrap();
         assert!(out.stdout_str().trim().contains('s'), "{out:?}");
+    }
+
+    #[tokio::test]
+    async fn duplicate_shell_copies_get_distinct_short_labels() {
+        let home = Path::new("/Users/dev");
+        let sys_bash = PathBuf::from("/bin/bash");
+        let brew_bash = PathBuf::from("/opt/homebrew/bin/bash");
+        let sys_zsh = PathBuf::from("/bin/zsh");
+
+        let mut mock = MockCommandRunner::new();
+        for (shell, prog, out) in [
+            ("bash", &sys_bash, "\n__MACAUDIT_PATH__/sys-only:/usr/bin\n"),
+            ("bash", &brew_bash, "\n__MACAUDIT_PATH__/brew-only:/usr/bin\n"),
+            ("zsh", &sys_zsh, "\n__MACAUDIT_PATH__/zsh-only:/usr/bin\n"),
+        ] {
+            for mode in ProbeMode::ALL {
+                let args = probe_args(home, shell, prog, mode);
+                let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+                mock = mock.on("/usr/bin/env", &refs, out);
+            }
+        }
+        let mock: Arc<dyn CommandRunner> = Arc::new(mock);
+        let got = probe_shells(
+            &mock,
+            home,
+            &[("bash", sys_bash), ("bash", brew_bash), ("zsh", sys_zsh)],
+            &CancellationToken::new(),
+        )
+        .await;
+
+        assert!(got.complete(), "{got:?}");
+        assert_eq!(
+            got.containing(Path::new("/zsh-only")),
+            vec!["zsh (terminal)", "zsh (command)"]
+        );
+        let sys_labels = got.containing(Path::new("/sys-only"));
+        let brew_labels = got.containing(Path::new("/brew-only"));
+        assert_eq!(sys_labels.len(), 2);
+        assert_eq!(brew_labels.len(), 2);
+        assert_ne!(sys_labels, brew_labels);
+        assert!(sys_labels[0].contains("/bin/bash"), "{sys_labels:?}");
+        assert!(
+            brew_labels[0].contains("/opt/homebrew/bin/bash"),
+            "{brew_labels:?}"
+        );
+    }
+
+    #[test]
+    fn discovers_login_etc_standard_and_path_shells_deduped_by_physical_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mk_exe = |rel: &str| {
+            let p = tmp.path().join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, "#!/bin/sh\n").unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            p
+        };
+
+        let login_zsh = mk_exe("login/zsh");
+        let brew_bash = mk_exe("homebrew/bash");
+        let alias_dir = tmp.path().join("alias");
+        std::fs::create_dir_all(&alias_dir).unwrap();
+        let alias_bash = alias_dir.join("bash");
+        std::os::unix::fs::symlink(&brew_bash, &alias_bash).unwrap();
+        let tcsh = mk_exe("other/tcsh");
+        let nu = mk_exe("other/nu");
+        let std_bash = mk_exe("std/bash");
+        let path_fish = mk_exe("path_bin/fish");
+
+        let etc_shells = tmp.path().join("etc_shells");
+        std::fs::write(
+            &etc_shells,
+            format!(
+                "# comment\n{}\n{}\n{}\n{}\n/nonexistent/fish\n",
+                brew_bash.display(),
+                alias_bash.display(),
+                tcsh.display(),
+                nu.display()
+            ),
+        )
+        .unwrap();
+
+        let path_env = std::env::join_paths([path_fish.parent().unwrap()]).unwrap();
+        let found = discover_shells(
+            std::slice::from_ref(&login_zsh),
+            &etc_shells,
+            Some(path_env.as_os_str()),
+            std::slice::from_ref(&std_bash),
+        );
+
+        assert_eq!(
+            found,
+            vec![
+                ("zsh", login_zsh),
+                ("bash", brew_bash),
+                ("bash", std_bash),
+                ("fish", path_fish),
+            ]
+        );
     }
 }

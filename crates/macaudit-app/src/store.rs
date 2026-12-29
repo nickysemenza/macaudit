@@ -83,8 +83,6 @@ pub enum LensSortCol {
 pub enum ViewMode {
     Table,
     Treemap,
-    /// App Storage only: data whose app is gone.
-    Leftovers,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -387,6 +385,8 @@ pub struct AuditStore {
 
     // Lens state
     pub lens_view: ViewMode,
+    /// App Storage only: show orphaned app data instead of the owner lens.
+    pub app_storage_leftovers: bool,
     pub lens_sort: LensSortCol,
     pub lens_sort_asc: bool,
     pub selected_owner: HashMap<Axis, String>,
@@ -522,6 +522,7 @@ impl AuditStore {
             live_files: Vec::new(),
             live_files_rx: None,
             lens_view: ViewMode::Table,
+            app_storage_leftovers: false,
             lens_sort: LensSortCol::Exclusive,
             lens_sort_asc: false,
             selected_owner: HashMap::new(),
@@ -2760,6 +2761,31 @@ mod tests {
             .collect();
         assert_eq!(shown, vec![orphan.id]);
         assert_eq!(store.leftover_count(), 1);
+    }
+
+    #[test]
+    fn projects_lens_keeps_table_or_treemap_when_app_storage_shows_leftovers() {
+        let mut store = AuditStore::new(AppOptions {
+            home_override: None,
+            initial_root: None,
+            config_path: None,
+            fake: true,
+            offline: true,
+            rm_mode: false,
+        })
+        .expect("init store");
+        store.select_nav(NavItem::AppStorage);
+        store.app_storage_leftovers = true;
+        store.select_nav(NavItem::Projects);
+        assert!(
+            store.lens_view == ViewMode::Table || store.lens_view == ViewMode::Treemap,
+            "Projects must keep Table or Treemap selected, got {:?}",
+            store.lens_view
+        );
+        store.lens_view = ViewMode::Treemap;
+        store.select_nav(NavItem::AppStorage);
+        assert!(store.app_storage_leftovers);
+        assert_eq!(store.lens_view, ViewMode::Treemap);
     }
 
     #[test]
