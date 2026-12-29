@@ -281,10 +281,12 @@ pub fn check_idle(
         return Err(format!("contains a Git checkout: {}", p.display()));
     }
     if facts.idle_for(SystemTime::now()) < min_idle {
-        return Err(format!(
-            "changed within the last {} hours",
-            min_idle.as_secs() / 3600
-        ));
+        let hours = min_idle.as_secs() / 3600;
+        return Err(if hours > 48 {
+            format!("changed within the last {} days", hours / 24)
+        } else {
+            format!("changed within the last {hours} hours")
+        });
     }
     Ok(facts)
 }
