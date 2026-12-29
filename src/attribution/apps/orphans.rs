@@ -1124,6 +1124,7 @@ fn build_trashable_finding(
         "last_changed": last_changed_str,
         "group": "Orphaned app data",
         "may_hold_user_data": user_data,
+        "total_bytes": size_bytes,
     });
     if reclaims_bytes < size_bytes {
         meta["externally_linked_bytes"] = json!(size_bytes.saturating_sub(reclaims_bytes));
@@ -1131,7 +1132,8 @@ fn build_trashable_finding(
 
     Finding::new(FindingKind::OrphanedAppData, &key, title)
         .path(path.to_path_buf())
-        .size(size_bytes)
+        // Totals add up `size_bytes`, so it holds only what removal can free.
+        .size(reclaims_bytes)
         .last_used(last_changed)
         .severity(Severity::Reclaimable)
         .detail(detail)
@@ -1977,8 +1979,9 @@ mod tests {
             .iter()
             .find(|r| matches!(r.command, RemedyCommand::Trash { .. }))
             .unwrap();
-        let total = f.size_bytes.unwrap();
+        let total = f.meta["total_bytes"].as_u64().unwrap();
         let reclaims = trash.reclaims_bytes.unwrap();
+        assert_eq!(f.size_bytes, Some(reclaims));
         assert!(total > reclaims, "total={total} reclaims={reclaims}");
         assert!((16_384..65_536).contains(&reclaims), "reclaims={reclaims}");
     }

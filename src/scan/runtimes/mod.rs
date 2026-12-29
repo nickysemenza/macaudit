@@ -12,6 +12,7 @@
 mod discover;
 mod pins;
 mod policy;
+mod references;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -29,6 +30,7 @@ use crate::scan::{ScanCtx, Scanner};
 use discover::{discover_all, measure_copy, RuntimeCopy};
 use pins::discover_project_pins;
 use policy::{check_bun_global_packages, evaluate_removal, evaluate_shell_picks};
+use references::{venv_candidates, References};
 
 #[derive(Default)]
 pub struct RuntimesScanner {
@@ -49,6 +51,28 @@ impl RuntimesScanner {
             .get(&ScannerId::Fs)
             .map(|snap| snap.dir_trees.clone())
             .unwrap_or_default()
+    }
+}
+
+/// Why `root` may not be removed after all, checked right before cleanup with
+/// fresh shell probes. `Ok` when nothing depends on it. Blocking.
+pub(crate) fn still_unused(
+    root: &std::path::Path,
+    command: &str,
+    probes: &shell_probe::ShellProbes,
+    paths: &crate::config::Paths,
+    config: &crate::config::ToolsConfig,
+) -> Result<(), String> {
+    if !probes.complete() {
+        return Err("could not check every shell's PATH".into());
+    }
+    if let Some(shell) = probes.picking(command, root).first() {
+        return Err(format!("{} now runs this copy", shell.label()));
+    }
+    match References::collect(probes, paths, config, &[]).holding(root, &[], probes, paths, config)
+    {
+        Some(why) => Err(why),
+        None => Ok(()),
     }
 }
 
@@ -88,6 +112,21 @@ impl Scanner for RuntimesScanner {
         let bun_globals = check_bun_global_packages(&bun_home);
         let probes_complete = probes.complete();
 
+        let (references, venvs_known) = {
+            let (probes, paths, config) = (probes.clone(), ctx.paths.clone(), ctx.config.clone());
+            let trees = fs_trees.clone();
+            tokio::task::spawn_blocking(move || {
+                let venvs = venv_candidates(&trees, &paths.home);
+                let known = venvs.is_some();
+                let dirs = venvs.unwrap_or_default();
+                (
+                    References::collect(&probes, &paths, &config.tools, &dirs),
+                    known,
+                )
+            })
+            .await?
+        };
+
         let mut by_runtime: BTreeMap<String, Vec<EvaluatedCopy>> = BTreeMap::new();
 
         for copy in copies {
@@ -97,8 +136,23 @@ impl Scanner for RuntimesScanner {
             let measurement = measure_copy(&ctx, &copy.root, &fs_trees).await;
             let pick = evaluate_shell_picks(&copy, &probes, &ctx.paths, &ctx.config.tools);
             let matched_pins = project_pins.matching(&copy.runtime, &copy.version, &copy.aliases);
+            let held = references
+                .holding(
+                    &copy.root,
+                    &copy.aliases,
+                    &probes,
+                    &ctx.paths,
+                    &ctx.config.tools,
+                )
+                .or_else(|| {
+                    (copy.runtime == "python" && !venvs_known).then(|| {
+                        "this scan did not cover Home, where virtual environments may use it"
+                            .to_string()
+                    })
+                });
             let decision = evaluate_removal(
                 &copy,
+                held,
                 &pick,
                 probes_complete,
                 &matched_pins,

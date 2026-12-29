@@ -210,8 +210,10 @@ pub(crate) fn check_bun_global_packages(bun_home: &Path) -> Result<Vec<String>, 
 
 /// Decide whether `copy` is eligible for a guarded removal action or must be
 /// kept (with the reason(s) recorded in `kept_because`).
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn evaluate_removal(
     copy: &RuntimeCopy,
+    held: Option<String>,
     pick: &ShellPickInfo,
     probes_complete: bool,
     matched_pins: &[MatchedPin],
@@ -265,6 +267,10 @@ pub(crate) fn evaluate_removal(
         } else {
             reasons.push(format!("picked by {}", pick.picked_by.join(", ")));
         }
+    }
+
+    if pick.picked_by.is_empty() {
+        reasons.extend(held);
     }
 
     if !matched_pins.is_empty() {

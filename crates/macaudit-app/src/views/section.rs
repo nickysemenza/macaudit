@@ -5,7 +5,7 @@ use macaudit::registry::{self, ViewKind};
 
 use crate::app::MacAuditApp;
 use crate::fmt;
-use crate::store::{BrewDepRow, BrewViewMode, SectionListRow, SectionStatus, SortCol};
+use crate::store::{BrewDepRow, BrewViewMode, SectionListRow, SectionStatus, SortCol, ViewMode};
 use crate::theme::Theme;
 use crate::views::{badge, card, empty_state, kv_row, metric_bar, severity_badge};
 
@@ -26,7 +26,12 @@ pub fn render_section(
     let meta = registry::section(section);
     let status = store.status.get(&section);
     let visible_ids = store.cached_section_ids(section);
-    let total_in_section = store.section_count(section);
+    let leftovers = section == ScannerId::AppStorage;
+    let total_in_section = if leftovers {
+        store.leftover_count()
+    } else {
+        store.section_count(section)
+    };
     let reclaimable = store.section_reclaimable_bytes(section);
 
     let mut root = div()
@@ -60,7 +65,11 @@ pub fn render_section(
                             .text_base()
                             .font_weight(gpui::FontWeight::BOLD)
                             .text_color(theme.text)
-                            .child(meta.title),
+                            .child(if leftovers {
+                                "App Storage leftovers"
+                            } else {
+                                meta.title
+                            }),
                     )
                     .child(badge(
                         if visible_ids.len() == total_in_section {
@@ -87,6 +96,18 @@ pub fn render_section(
                     .flex()
                     .items_center()
                     .gap_2()
+                    .when(leftovers, |el| {
+                        el.child(toggle_btn(
+                            "leftovers-back",
+                            "All App Storage",
+                            false,
+                            theme,
+                            cx.listener(|this, _, _, cx| {
+                                this.store.lens_view = ViewMode::Table;
+                                cx.notify();
+                            }),
+                        ))
+                    })
                     .when(section == ScannerId::Brew, |el| {
                         el.child(toggle_btn(
                             "brew-mode-list",

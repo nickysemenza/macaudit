@@ -743,7 +743,7 @@ impl UsageEvidence {
                 self.idle(path, *min_idle_secs, bundle_id.as_deref(), deps, token)
                     .await,
             ),
-            Guard::UnusedRuntime { root, command } => Some(self.unused(root, command)),
+            Guard::UnusedRuntime { root, command } => Some(self.unused(root, command, deps).await),
             _ => None,
         }
     }
@@ -760,11 +760,16 @@ impl UsageEvidence {
             if !self.spotlight {
                 return Err("Spotlight cannot confirm which apps are installed".into());
             }
-            let copies = usage::installed_copies(deps.runner.as_ref(), id, token)
-                .await
-                .map_err(|e| format!("could not look up {id}: {e:#}"))?;
-            if let Some(copy) = copies.first() {
-                return Err(format!("{id} is installed at {}", copy.display()));
+            if !usage::is_third_party_bundle_id(id) {
+                return Err(format!("not a third-party app identifier: {id}"));
+            }
+            for id in crate::attribution::apps::orphans::spotlight_lookup_ids(id) {
+                let copies = usage::installed_copies(deps.runner.as_ref(), &id, token)
+                    .await
+                    .map_err(|e| format!("could not look up {id}: {e:#}"))?;
+                if let Some(copy) = copies.first() {
+                    return Err(format!("{id} is installed at {}", copy.display()));
+                }
             }
         }
         let in_use = self.in_use.clone()?;
@@ -779,19 +784,21 @@ impl UsageEvidence {
         .map(|_| ())
     }
 
-    fn unused(&self, root: &Path, command: &str) -> Result<(), String> {
+    async fn unused(&self, root: &Path, command: &str, deps: &ExecDeps) -> Result<(), String> {
         if let Some(held) = self.in_use.as_ref().map_err(Clone::clone)?.holder(root) {
             return Err(format!("in use by a running process: {}", held.display()));
         }
         let shells = self
             .shells
-            .as_ref()
-            .filter(|s| s.complete())
+            .clone()
             .ok_or("could not check every shell's PATH")?;
-        match shells.picking(command, root).first() {
-            Some(shell) => Err(format!("{} now runs this copy", shell.label())),
-            None => Ok(()),
-        }
+        let (root, command) = (root.to_path_buf(), command.to_string());
+        let (paths, config) = (deps.paths.clone(), deps.config.clone());
+        tokio::task::spawn_blocking(move || {
+            crate::scan::runtimes::still_unused(&root, &command, &shells, &paths, &config.tools)
+        })
+        .await
+        .map_err(|e| format!("could not check what uses it: {e}"))?
     }
 }
 

@@ -71,13 +71,18 @@ pub(crate) async fn discover_project_pins(ctx: &ScanCtx, fs_trees: &[Arc<DirTree
     } else {
         ctx.paths.default_roots()
     };
+    let home = ctx.paths.home.clone();
     let max_depth = ctx.config.tools.project_max_depth;
     let budget = Duration::from_secs(ctx.config.tools.project_time_budget_secs);
     let trees: Vec<Arc<DirTree>> = fs_trees.to_vec();
 
-    tokio::task::spawn_blocking(move || build_pins(&roots, max_depth, budget, &trees))
-        .await
-        .unwrap_or_default()
+    tokio::task::spawn_blocking(move || {
+        let mut pins = build_pins(&roots, max_depth, budget, &trees);
+        collect_manager_defaults(&home, &mut pins.extra);
+        pins
+    })
+    .await
+    .unwrap_or_default()
 }
 
 fn build_pins(
@@ -167,6 +172,46 @@ fn sweep_tree_dirs(trees: &[Arc<DirTree>], root: &Path, max_depth: usize) -> Opt
 fn find_node<'a>(tree: &'a DirTree, target: &Path) -> Option<(PathBuf, DirectoryRef<'a>)> {
     let node = tree.node.find(&tree.root, target)?;
     Some((target.to_path_buf(), node))
+}
+
+/// Versions the managers themselves select. A lazily loaded manager (common
+/// for nvm) is in no shell's `PATH` until first use, so probes miss it.
+fn collect_manager_defaults(home: &Path, out: &mut Vec<ExtraPin>) {
+    let mut add = |source: PathBuf, runtime: &str, version: String| {
+        out.push(ExtraPin {
+            project: PathBuf::from("manager default"),
+            source,
+            runtime: runtime.into(),
+            declared_version: Some(version),
+        });
+    };
+    for (file, runtime) in [(".nvm/alias/default", "node"), (".pyenv/version", "python")] {
+        let source = home.join(file);
+        for version in std::fs::read_to_string(&source)
+            .unwrap_or_default()
+            .split_whitespace()
+        {
+            add(source.clone(), runtime, version.into());
+        }
+    }
+    let source = home.join(".config/mise/config.toml");
+    let tools = std::fs::read_to_string(&source)
+        .ok()
+        .and_then(|text| toml::from_str::<toml::Value>(&text).ok())
+        .and_then(|v| v.get("tools")?.as_table().cloned())
+        .unwrap_or_default();
+    for (tool, spec) in tools {
+        // mise names install folders `npm-prettier` for `npm:prettier`.
+        let (runtime, _) = super::discover::normalize_runtime(&tool.replace([':', '/'], "-"));
+        let specs = match spec {
+            toml::Value::Array(items) => items,
+            one => vec![one],
+        };
+        for spec in specs {
+            let version = spec.as_str().or_else(|| spec.get("version")?.as_str());
+            add(source.clone(), &runtime, version.unwrap_or("latest").into());
+        }
+    }
 }
 
 /// Read pin formats that `projects.rs` skips (`.nvmrc`, TOML-format
