@@ -7,6 +7,7 @@ use crate::fmt;
 use crate::squarify::{self, RectF, TreemapInput};
 use crate::store::{LensSortCol, SectionStatus, ViewMode};
 use crate::theme::Theme;
+use crate::views::section::render_section;
 use crate::views::{badge, card, empty_state, kv_row};
 
 const TREEMAP_W: f32 = 1000.0;
@@ -39,6 +40,10 @@ pub fn render_lens(
         Axis::Projects => "Projects",
         Axis::AppStorage => "App Storage",
     };
+
+    if axis == Axis::AppStorage && store.lens_view == ViewMode::Leftovers {
+        return render_section(app, ScannerId::AppStorage, theme, cx);
+    }
 
     if let Some(owner) = store.current_owner(axis) {
         return render_owner_detail(app, axis, owner, theme, cx);
@@ -134,7 +139,19 @@ pub fn render_lens(
                             this.store.lens_view = ViewMode::Treemap;
                             cx.notify();
                         }),
-                    )),
+                    ))
+                    .when(axis == Axis::AppStorage, |el| {
+                        el.child(mode_pill(
+                            "lens-leftovers",
+                            "Leftovers",
+                            false,
+                            theme,
+                            cx.listener(|this, _, _, cx| {
+                                this.store.lens_view = ViewMode::Leftovers;
+                                cx.notify();
+                            }),
+                        ))
+                    }),
             ),
     );
 

@@ -458,7 +458,26 @@ impl Scanner for FsScanner {
         ScannerId::Fs
     }
 
-    async fn scan(&self, mut ctx: ScanCtx) -> anyhow::Result<()> {
+    async fn scan(&self, ctx: ScanCtx) -> anyhow::Result<()> {
+        // A fixture home must not pull in this Mac's real temp folders.
+        let fixture_home = cfg!(test) || std::env::var_os("MACAUDIT_HOME").is_some();
+        let temp_roots = if fixture_home {
+            Vec::new()
+        } else {
+            crate::scan::scratch::default_temp_roots()
+        };
+        self.scan_with_temp_roots(ctx, &temp_roots, crate::scan::usage::SCRATCH_IDLE)
+            .await
+    }
+}
+
+impl FsScanner {
+    async fn scan_with_temp_roots(
+        &self,
+        mut ctx: ScanCtx,
+        temp_roots: &[PathBuf],
+        scratch_idle: Duration,
+    ) -> anyhow::Result<()> {
         // Resolve roots (tilde-expanded) or fall back to the home dir.
         let roots: Vec<PathBuf> = if ctx.config.scan.roots.is_empty() {
             vec![ctx.paths.home.clone()]
@@ -488,6 +507,13 @@ impl Scanner for FsScanner {
         let paths = ctx.paths.clone();
         let config = ctx.config.clone();
         let discovery_only = ctx.fs_discovery_only;
+
+        let scratch_roots = if discovery_only {
+            Vec::new()
+        } else {
+            crate::scan::scratch::select_temp_roots(&roots, &paths.home, temp_roots)
+        };
+        let runner = ctx.runner.clone();
 
         // The engine handed us `repo_tx` inside the ctx; TAKE it (not clone) so
         // the only surviving sender lives in the visitor. Otherwise a leftover
@@ -698,6 +724,45 @@ impl Scanner for FsScanner {
             derive_from_trees(&paths2, &tx2, gen, &token2, results, detected, threshold)
         })
         .await?;
+
+        if !token.is_cancelled() && !scratch_roots.is_empty() {
+            let scratch_started = Instant::now();
+            let in_use = crate::scan::usage::capture_in_use(runner.as_ref(), &token)
+                .await
+                .map_err(|e| format!("could not check open files: {e:#}"));
+            if !token.is_cancelled() {
+                let scratch_token = token.clone();
+                let scratch_findings = tokio::task::spawn_blocking(move || {
+                    crate::scan::scratch::scan_roots_with_idle(
+                        &scratch_roots,
+                        &in_use,
+                        scratch_idle,
+                        &|| scratch_token.is_cancelled(),
+                    )
+                })
+                .await?;
+                tracing::debug!(
+                    findings = scratch_findings.len(),
+                    elapsed_ms = scratch_started.elapsed().as_millis() as u64,
+                    "scratch temp folder scan finished"
+                );
+                for f in scratch_findings {
+                    if !deliver_event(
+                        &tx,
+                        &token,
+                        ScanEvent::Finding {
+                            scanner: ScannerId::Fs,
+                            gen,
+                            finding: Box::new(f),
+                        },
+                    )
+                    .await
+                    {
+                        break;
+                    }
+                }
+            }
+        }
         Ok(())
     }
 }
@@ -3687,5 +3752,62 @@ mod tests {
             )),
             "cancelled scan must not emit Largest files findings: {events:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn custom_root_skips_scratch_while_default_home_includes_it() {
+        let home = tempfile::tempdir().unwrap();
+        let custom = tempfile::tempdir().unwrap();
+        let scratch = tempfile::tempdir().unwrap();
+        let leftover = scratch.path().join("old-run");
+        fs::create_dir_all(&leftover).unwrap();
+        fs::write(leftover.join("data.bin"), vec![b'x'; 2 * 1024 * 1024]).unwrap();
+
+        let lsof_args = crate::scan::usage::lsof_args(crate::scan::usage::current_uid());
+        let lsof_refs: Vec<&str> = lsof_args.iter().map(String::as_str).collect();
+        let lsof_ok =
+            || Arc::new(MockCommandRunner::new().on("lsof", &lsof_refs, "p1\nf1\nn/dev/null\n"));
+
+        // Default Home scan (roots == [home], matching the engine): includes scratch.
+        let (mut ctx, rx, _) = ctx_for(home.path(), false, false, vec![]);
+        ctx.runner = lsof_ok();
+        FsScanner
+            .scan_with_temp_roots(ctx, &[scratch.path().to_path_buf()], Duration::ZERO)
+            .await
+            .unwrap();
+        let findings = drain(rx);
+        let canon_leftover = leftover.canonicalize().unwrap();
+        assert!(findings.iter().any(|f| {
+            f.kind == FindingKind::CacheDir
+                && f.meta["group"] == crate::scan::scratch::GROUP
+                && f.path.as_deref() == Some(canon_leftover.as_path())
+                && f.severity == Severity::Reclaimable
+        }));
+
+        // Custom root that does not contain scratch: skips scratch completely.
+        let (mut ctx, rx, _) = ctx_for(home.path(), false, false, vec![]);
+        Arc::make_mut(&mut ctx.config).scan.roots =
+            vec![custom.path().to_string_lossy().into_owned()];
+        ctx.runner = lsof_ok();
+        FsScanner
+            .scan_with_temp_roots(ctx, &[scratch.path().to_path_buf()], Duration::ZERO)
+            .await
+            .unwrap();
+        let findings = drain(rx);
+        assert!(findings
+            .iter()
+            .all(|f| f.meta["group"] != crate::scan::scratch::GROUP));
+
+        // Discovery-only scan (git without disk): skips scratch completely.
+        let (mut ctx, rx, _) = ctx_for(home.path(), false, true, vec![]);
+        ctx.runner = lsof_ok();
+        FsScanner
+            .scan_with_temp_roots(ctx, &[scratch.path().to_path_buf()], Duration::ZERO)
+            .await
+            .unwrap();
+        let findings = drain(rx);
+        assert!(findings
+            .iter()
+            .all(|f| f.meta["group"] != crate::scan::scratch::GROUP));
     }
 }

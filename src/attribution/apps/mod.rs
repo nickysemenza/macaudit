@@ -7,6 +7,7 @@ pub mod candidates;
 pub mod curated;
 pub mod entitlements;
 pub mod linkers;
+pub mod orphans;
 pub mod owners;
 
 use std::path::Path;
@@ -20,6 +21,15 @@ use super::model::{Claim, EvidenceTier, Owner, OwnerKind, ResolveEnv};
 /// registry alongside the claims so `accounting::account` can give every
 /// owner a row, even one nothing linked to.
 pub fn resolve(env: &ResolveEnv<'_>) -> (Vec<Owner>, Vec<Claim>) {
+    let (owners, claims, _) = resolve_with_installed(env);
+    (owners, claims)
+}
+
+/// Like [`resolve`], also returning the installed-software context used by
+/// `orphans::detect` without recomputing owners or entitlements.
+pub fn resolve_with_installed(
+    env: &ResolveEnv<'_>,
+) -> (Vec<Owner>, Vec<Claim>, orphans::InstalledContext) {
     let discovered = owners::discover(env);
     let app_paths: Vec<&Path> = discovered
         .apps
@@ -27,6 +37,7 @@ pub fn resolve(env: &ResolveEnv<'_>) -> (Vec<Owner>, Vec<Claim>) {
         .filter_map(|a| a.owner.path.as_deref())
         .collect();
     let groups = entitlements::app_groups_for(env, &app_paths);
+    let installed = orphans::InstalledContext::from_env(env, &discovered, &groups);
     let candidate_list = candidates::collect(env);
 
     let mut claims = linkers::link(env, &discovered, &candidate_list, &groups);
@@ -74,5 +85,5 @@ pub fn resolve(env: &ResolveEnv<'_>) -> (Vec<Owner>, Vec<Claim>) {
             path: None,
         });
     }
-    (owners, claims)
+    (owners, claims, installed)
 }

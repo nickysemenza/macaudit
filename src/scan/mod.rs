@@ -13,6 +13,7 @@ pub mod walk;
 // Concrete scanners (stubs until their lane lands).
 pub mod apps;
 pub mod brew;
+pub mod broken_links;
 pub mod docker;
 pub mod fs;
 pub mod git;
@@ -22,12 +23,15 @@ pub mod ios;
 pub mod launchd;
 pub mod ports;
 pub mod runtimes;
+pub mod scratch;
 pub mod shell_env;
+pub mod shell_probe;
 pub mod simulator;
 pub mod ssh_keys;
 pub mod system;
 pub mod tcc;
 pub mod time_machine;
+pub mod usage;
 pub mod volume;
 
 use std::path::Path;

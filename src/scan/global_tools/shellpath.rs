@@ -1,5 +1,7 @@
-//! Inherited process PATH and filesystem-only executable resolution.
-//! Automatic scans never launch a shell or execute user startup files.
+//! Inherited process PATH and filesystem-only executable resolution for the
+//! Global Tools section. Global Tools does not launch a shell or execute user
+//! startup files; shell PATH probing for other sections lives in
+//! `crate::scan::shell_probe`.
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -10,7 +12,7 @@ use crate::config::Paths;
 use crate::scan::ScanCtx;
 
 pub const DISCLOSURE: &str =
-    "Automatic scans use inherited process PATH and filesystem metadata; user shell startup configuration is not executed.";
+    "Global Tools uses inherited process PATH and filesystem metadata; user shell startup configuration is not executed here.";
 
 #[derive(Serialize, Clone, Debug, Default)]
 pub struct ShellPath {

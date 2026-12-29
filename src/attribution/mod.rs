@@ -139,20 +139,23 @@ async fn run(
         ctx.token.clone(),
     );
     let gen = ctx.gen;
-    let set = tokio::task::spawn_blocking(move || -> anyhow::Result<FootprintSet> {
-        let _materialization = crate::scan::walk::listing::MaterializationGuard::enter().map_err(
-            |error| {
-                anyhow::anyhow!("attribution filesystem pass unavailable: no-materialization policy failed: {error}")
-            },
-        )?;
-        let trees: Vec<Arc<crate::scan::walk::DirTree>> = snapshots
-            .values()
-            .flat_map(|s| s.dir_trees.iter().cloned())
-            .collect();
-        let env = ResolveEnv::new(&paths, &config, &trees, &snapshots, runner.as_ref())
-            .with_token(token);
-        Ok(resolve_axis(axis, &env))
-    })
+    let (set, installed) = tokio::task::spawn_blocking(
+        move || -> anyhow::Result<(FootprintSet, Option<apps::orphans::InstalledContext>)> {
+            let _materialization =
+                crate::scan::walk::listing::MaterializationGuard::enter().map_err(|error| {
+                    anyhow::anyhow!(
+                        "attribution filesystem pass unavailable: no-materialization policy failed: {error}"
+                    )
+                })?;
+            let trees: Vec<Arc<crate::scan::walk::DirTree>> = snapshots
+                .values()
+                .flat_map(|s| s.dir_trees.iter().cloned())
+                .collect();
+            let env = ResolveEnv::new(&paths, &config, &trees, &snapshots, runner.as_ref())
+                .with_token(token);
+            Ok(resolve_axis(axis, &env))
+        },
+    )
     .await??;
     // `resolve_axis`'s resolve pass has no way to know this scan's
     // generation or which dependency sections came back missing — both are
@@ -166,6 +169,25 @@ async fn run(
     };
 
     emit_set(ctx, &set).await;
+    // Orphaned app data rows are emitted only when every App Storage
+    // dependency reported (`missing_deps` is empty): without Apps/Brew/Tools/
+    // Disk, "no owner" means nothing.
+    if axis == Axis::AppStorage && set.missing_deps.is_empty() {
+        if let Some(installed) = installed {
+            let orphans = apps::orphans::detect(
+                &set.unattributed,
+                &installed,
+                &ctx.paths,
+                ctx.runner.clone(),
+                &ctx.token,
+                crate::scan::usage::ORPHAN_IDLE,
+            )
+            .await;
+            for f in orphans {
+                ctx.emit(f).await;
+            }
+        }
+    }
     let _ = ctx
         .tx
         .send(ScanEvent::Footprints {
@@ -181,7 +203,10 @@ async fn run(
 /// (per-owner resolvers plus the once-per-scan ecosystem/baseline pass),
 /// account for them, then attach the non-byte facts (worktrees, live
 /// processes, listening ports) that accounting doesn't model.
-fn resolve_axis(axis: Axis, env: &ResolveEnv<'_>) -> FootprintSet {
+fn resolve_axis(
+    axis: Axis,
+    env: &ResolveEnv<'_>,
+) -> (FootprintSet, Option<apps::orphans::InstalledContext>) {
     match axis {
         Axis::Projects => {
             let index = projects::discovery::discover(env);
@@ -217,11 +242,14 @@ fn resolve_axis(axis: Axis, env: &ResolveEnv<'_>) -> FootprintSet {
                 fp.ports = ports;
             }
             let _ = &mut by_key;
-            set
+            (set, None)
         }
         Axis::AppStorage => {
-            let (owners, claims) = apps::resolve(env);
-            accounting::account(claims, &owners, env, axis)
+            let (owners, claims, installed) = apps::resolve_with_installed(env);
+            (
+                accounting::account(claims, &owners, env, axis),
+                Some(installed),
+            )
         }
     }
 }
@@ -341,5 +369,119 @@ mod tests {
                 _ => assert!(deps_of(*id).is_empty(), "{id:?} should have no deps"),
             }
         }
+    }
+
+    #[tokio::test]
+    async fn missing_dependency_emits_no_orphan_rows() {
+        use crate::config::{Config, Paths};
+        use crate::model::FindingKind;
+        use crate::runner::MockCommandRunner;
+        use crate::scan::walk::DirNode;
+        use std::time::Duration;
+        use tokio_util::sync::CancellationToken;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let orphan_dir = tmp.path().join("Library/Caches/com.example.orphan");
+        std::fs::create_dir_all(&orphan_dir).unwrap();
+        std::fs::write(orphan_dir.join("data"), vec![1u8; 4096]).unwrap();
+
+        let root_node = DirNode {
+            name: tmp.path().to_string_lossy().into(),
+            alloc: 4096,
+            apparent: 4096,
+            files: 1,
+            dirs: 3,
+            children: vec![DirNode {
+                name: "Library".into(),
+                alloc: 4096,
+                apparent: 4096,
+                files: 1,
+                dirs: 2,
+                children: vec![DirNode {
+                    name: "Caches".into(),
+                    alloc: 4096,
+                    apparent: 4096,
+                    files: 1,
+                    dirs: 1,
+                    children: vec![DirNode {
+                        name: "com.example.orphan".into(),
+                        alloc: 4096,
+                        apparent: 4096,
+                        files: 1,
+                        dirs: 0,
+                        ..DirNode::default()
+                    }]
+                    .into_boxed_slice(),
+                    ..DirNode::default()
+                }]
+                .into_boxed_slice(),
+                ..DirNode::default()
+            }]
+            .into_boxed_slice(),
+            ..DirNode::default()
+        };
+        let tree = testutil::tree_fixture(tmp.path(), &root_node);
+
+        // Register Fs, Brew, Tools as finished, but omit Apps so `missing_deps`
+        // contains `ScannerId::Apps`.
+        let bus = ScanBus::new();
+        let tok = CancellationToken::new();
+        bus.begin(
+            1,
+            &[
+                (ScannerId::Fs, tok.clone()),
+                (ScannerId::Brew, tok.clone()),
+                (ScannerId::Tools, tok.clone()),
+            ],
+        );
+        bus.observe(&ScanEvent::DirTree {
+            scanner: ScannerId::Fs,
+            gen: 1,
+            tree,
+        });
+        for dep in [ScannerId::Fs, ScannerId::Brew, ScannerId::Tools] {
+            bus.observe(&ScanEvent::Finished {
+                scanner: dep,
+                gen: 1,
+                duration: Duration::from_millis(1),
+            });
+        }
+
+        let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+        let ctx = ScanCtx {
+            tx,
+            token: CancellationToken::new(),
+            gen: 1,
+            config: Arc::new(Config::default()),
+            paths: Arc::new(Paths::from_home(tmp.path())),
+            runner: Arc::new(MockCommandRunner::new()),
+            current: ScannerId::AppStorage,
+            repo_tx: None,
+            repo_rx: None,
+            fs_discovery_only: false,
+        };
+
+        AppStorageScanner::new(bus).scan(ctx).await.unwrap();
+
+        let mut orphan_count = 0;
+        let mut saw_missing_apps = false;
+        while let Ok(ev) = rx.try_recv() {
+            match ev {
+                ScanEvent::Finding { finding, .. }
+                    if finding.kind == FindingKind::OrphanedAppData =>
+                {
+                    orphan_count += 1;
+                }
+                ScanEvent::Footprints { set, .. } => {
+                    saw_missing_apps = set.missing_deps.contains(&ScannerId::Apps);
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_missing_apps, "expected Apps in missing_deps");
+        assert_eq!(
+            orphan_count, 0,
+            "missing dependency must emit no OrphanedAppData rows"
+        );
     }
 }

@@ -170,6 +170,9 @@ pub enum FindingKind {
     /// A synthetic Baseline/Unattributed/Coverage row for the App Storage
     /// axis.
     AppStorageBucket,
+    /// An unattributed App Storage path that looks like leftover data from an
+    /// uninstalled app (or a large name-only unattributed folder for review).
+    OrphanedAppData,
     BrewFormula,
     BrewCask,
     /// One installation of a globally installed developer tool (npm/pnpm/
@@ -184,6 +187,8 @@ pub enum FindingKind {
     CacheDir,
     LaunchdItem,
     PathEntry,
+    /// A symlink in a common tool/completion directory whose target is missing.
+    BrokenLink,
     RuntimeVersion,
     DockerObject,
     PortListener,
@@ -226,7 +231,9 @@ impl FindingKind {
             FindingKind::DiskCategory => ScannerId::Fs,
             FindingKind::App => ScannerId::Apps,
             FindingKind::Project | FindingKind::ProjectBucket => ScannerId::Projects,
-            FindingKind::AppOwner | FindingKind::AppStorageBucket => ScannerId::AppStorage,
+            FindingKind::AppOwner
+            | FindingKind::AppStorageBucket
+            | FindingKind::OrphanedAppData => ScannerId::AppStorage,
             FindingKind::BrewFormula | FindingKind::BrewCask => ScannerId::Brew,
             FindingKind::GlobalTool
             | FindingKind::CommandResolution
@@ -236,7 +243,7 @@ impl FindingKind {
             | FindingKind::IosBackup
             | FindingKind::LargeFile => ScannerId::Fs,
             FindingKind::LaunchdItem => ScannerId::Launchd,
-            FindingKind::PathEntry => ScannerId::ShellEnv,
+            FindingKind::PathEntry | FindingKind::BrokenLink => ScannerId::ShellEnv,
             FindingKind::RuntimeVersion => ScannerId::Runtimes,
             FindingKind::DockerObject => ScannerId::Docker,
             FindingKind::PortListener => ScannerId::Ports,
@@ -264,6 +271,7 @@ impl FindingKind {
         FindingKind::AppOwner,
         FindingKind::ProjectBucket,
         FindingKind::AppStorageBucket,
+        FindingKind::OrphanedAppData,
         FindingKind::BrewFormula,
         FindingKind::BrewCask,
         FindingKind::GlobalTool,
@@ -273,6 +281,7 @@ impl FindingKind {
         FindingKind::CacheDir,
         FindingKind::LaunchdItem,
         FindingKind::PathEntry,
+        FindingKind::BrokenLink,
         FindingKind::RuntimeVersion,
         FindingKind::DockerObject,
         FindingKind::PortListener,
@@ -308,6 +317,7 @@ impl FindingKind {
             FindingKind::AppOwner => "app_owner",
             FindingKind::ProjectBucket => "project_bucket",
             FindingKind::AppStorageBucket => "app_storage_bucket",
+            FindingKind::OrphanedAppData => "orphaned_app_data",
             FindingKind::BrewFormula => "brew_formula",
             FindingKind::BrewCask => "brew_cask",
             FindingKind::GlobalTool => "global_tool",
@@ -317,6 +327,7 @@ impl FindingKind {
             FindingKind::CacheDir => "cache_dir",
             FindingKind::LaunchdItem => "launchd_item",
             FindingKind::PathEntry => "path_entry",
+            FindingKind::BrokenLink => "broken_link",
             FindingKind::RuntimeVersion => "runtime_version",
             FindingKind::DockerObject => "docker_object",
             FindingKind::PortListener => "port_listener",
@@ -449,6 +460,25 @@ pub enum Guard {
         name: String,
         interpreter: PathBuf,
     },
+    /// A path offered because it looks abandoned (temp folder, app data):
+    /// still unchanged for `min_idle_secs`, not open in any process, holding
+    /// no Git checkout or other user's files, and — when `bundle_id` is set —
+    /// that app is still not installed anywhere Spotlight can see.
+    IdlePath {
+        path: PathBuf,
+        min_idle_secs: u64,
+        bundle_id: Option<String>,
+    },
+    /// A symlink offered because its target is missing: still a symlink to
+    /// `expected_target`, and that target still does not exist.
+    BrokenLink {
+        path: PathBuf,
+        expected_target: PathBuf,
+    },
+    /// A runtime copy offered because nothing uses it: no process holds
+    /// `root`, every probed shell still answers, and none picks `command`
+    /// from `root`.
+    UnusedRuntime { root: PathBuf, command: String },
 }
 
 /// The concrete thing a remedy does. Every path/arg comes from the scan itself.

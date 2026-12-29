@@ -110,6 +110,38 @@ impl ProjectIndex {
         serde_json::to_value(&self.coverage).unwrap_or(Value::Null)
     }
 
+    /// Version-pin references (`tool_versions`, `version_file`,
+    /// `package_manager`, `bootstrap_pin`) for any of `names`, excluding CI
+    /// token greps and ordinary package dependencies.
+    pub(crate) fn version_pins(&self, names: &[&str]) -> Vec<ProjectRef> {
+        const PIN_KINDS: &[&str] = &[
+            "tool_versions",
+            "version_file",
+            "package_manager",
+            "bootstrap_pin",
+        ];
+        let mut out = Vec::new();
+        for name in names {
+            if let Some(refs) = self.refs.get(&name.to_ascii_lowercase()) {
+                out.extend(refs.iter().filter(|r| PIN_KINDS.contains(&r.kind)).cloned());
+            }
+        }
+        out.sort_by(|a, b| (&a.project, &a.source, &a.tool).cmp(&(&b.project, &b.source, &b.tool)));
+        out.dedup();
+        out
+    }
+
+    /// Distinct project directories that contributed references to this index.
+    pub(crate) fn project_dirs(&self) -> Vec<PathBuf> {
+        let dirs: BTreeSet<PathBuf> = self
+            .refs
+            .values()
+            .flatten()
+            .map(|r| r.project.clone())
+            .collect();
+        dirs.into_iter().collect()
+    }
+
     fn push(&mut self, r: ProjectRef) {
         self.refs
             .entry(r.tool.to_ascii_lowercase())
@@ -592,6 +624,34 @@ pub fn index_roots(roots: &[PathBuf], max_depth: usize, budget: Duration) -> Pro
                 Ok(m) if m.is_dir() => stack.push((e, depth + 1)),
                 _ => {}
             }
+        }
+    }
+    idx.coverage.elapsed_ms = start.elapsed().as_millis() as u64;
+    idx
+}
+
+/// Index version-pin files from already-discovered candidate directories
+/// (such as those swept from an in-memory `DirTree`) without re-walking disk.
+pub(crate) fn index_candidate_dirs(
+    dirs: impl IntoIterator<Item = PathBuf>,
+    budget: Duration,
+) -> ProjectIndex {
+    let start = Instant::now();
+    let mut idx = ProjectIndex::default();
+    for dir in dirs {
+        if start.elapsed() > budget || idx.coverage.scanned >= MAX_PROJECTS {
+            idx.coverage.truncated = true;
+            break;
+        }
+        if is_project(&dir)
+            || dir.join("rust-toolchain").exists()
+            || dir.join("rust-toolchain.toml").exists()
+            || dir.join(".nvmrc").exists()
+        {
+            idx.coverage.scanned += 1;
+            index_package_json(&mut idx, &dir);
+            index_version_files(&mut idx, &dir);
+            index_bootstrap_scripts(&mut idx, &dir);
         }
     }
     idx.coverage.elapsed_ms = start.elapsed().as_millis() as u64;

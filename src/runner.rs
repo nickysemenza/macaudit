@@ -19,6 +19,8 @@ const MAX_OUTPUT_BYTES: usize = 32 * 1024 * 1024;
 const DEFAULT_SUBPROCESS_CONCURRENCY: usize = 6;
 const MAX_ARGUMENT_BYTES: usize = 1024 * 1024;
 const MAX_ARGUMENTS: usize = 4096;
+/// `/usr/bin/env` assignment that marks a shell startup probe.
+pub const SHELL_PROBE_ENV: &str = "MACAUDIT_SHELL_PROBE=1";
 
 #[derive(Debug, thiserror::Error)]
 pub enum CommandError {
@@ -371,7 +373,21 @@ async fn execute_owned(
     cmd.args(&args);
     cmd.kill_on_drop(true);
     #[cfg(unix)]
-    cmd.process_group(0);
+    if args.iter().any(|a| a == SHELL_PROBE_ENV) {
+        // An interactive shell in a background process group stops itself
+        // (SIGTTOU) while claiming our terminal. A new session has none, and
+        // its leader still leads its process group, so group kill works.
+        unsafe {
+            cmd.pre_exec(|| {
+                if libc::setsid() == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+    } else {
+        cmd.process_group(0);
+    }
     if std::path::Path::new(cmd.as_std().get_program()).file_name()
         == Some(std::ffi::OsStr::new("git"))
     {
