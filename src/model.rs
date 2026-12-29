@@ -184,6 +184,8 @@ pub enum FindingKind {
     CacheDir,
     LaunchdItem,
     PathEntry,
+    /// A symlink in a common tool/completion directory whose target is missing.
+    BrokenLink,
     RuntimeVersion,
     DockerObject,
     PortListener,
@@ -236,7 +238,7 @@ impl FindingKind {
             | FindingKind::IosBackup
             | FindingKind::LargeFile => ScannerId::Fs,
             FindingKind::LaunchdItem => ScannerId::Launchd,
-            FindingKind::PathEntry => ScannerId::ShellEnv,
+            FindingKind::PathEntry | FindingKind::BrokenLink => ScannerId::ShellEnv,
             FindingKind::RuntimeVersion => ScannerId::Runtimes,
             FindingKind::DockerObject => ScannerId::Docker,
             FindingKind::PortListener => ScannerId::Ports,
@@ -273,6 +275,7 @@ impl FindingKind {
         FindingKind::CacheDir,
         FindingKind::LaunchdItem,
         FindingKind::PathEntry,
+        FindingKind::BrokenLink,
         FindingKind::RuntimeVersion,
         FindingKind::DockerObject,
         FindingKind::PortListener,
@@ -317,6 +320,7 @@ impl FindingKind {
             FindingKind::CacheDir => "cache_dir",
             FindingKind::LaunchdItem => "launchd_item",
             FindingKind::PathEntry => "path_entry",
+            FindingKind::BrokenLink => "broken_link",
             FindingKind::RuntimeVersion => "runtime_version",
             FindingKind::DockerObject => "docker_object",
             FindingKind::PortListener => "port_listener",
