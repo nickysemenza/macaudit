@@ -22,6 +22,7 @@ pub mod ios;
 pub mod launchd;
 pub mod ports;
 pub mod runtimes;
+pub mod scratch;
 pub mod shell_env;
 pub mod shell_probe;
 pub mod simulator;
