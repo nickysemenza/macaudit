@@ -160,7 +160,7 @@ pub fn probe_args(home: &Path, shell: &str, program: &Path, mode: ProbeMode) -> 
             home.file_name().unwrap_or_default().to_string_lossy()
         ),
         "TERM=dumb".into(),
-        "MACAUDIT_SHELL_PROBE=1".into(),
+        crate::runner::SHELL_PROBE_ENV.into(),
         format!("SHELL={}", program.display()),
         format!("PATH={BASE_PATH}"),
         program.display().to_string(),
@@ -308,5 +308,22 @@ mod tests {
         let picking = got.picking("tool", &home.join("installs/tool-1"));
         assert_eq!(picking.len(), 1);
         assert_eq!(picking[0].mode, ProbeMode::Terminal);
+    }
+
+    #[tokio::test]
+    async fn probes_lead_their_own_session() {
+        // `s` in ps state marks a session leader: no terminal to fight over.
+        let args = [
+            "-i",
+            crate::runner::SHELL_PROBE_ENV,
+            "/bin/sh",
+            "-c",
+            "/bin/ps -o stat= -p $$; :",
+        ];
+        let out = RealCommandRunner
+            .run("/usr/bin/env", &args, &CancellationToken::new())
+            .await
+            .unwrap();
+        assert!(out.stdout_str().trim().contains('s'), "{out:?}");
     }
 }
