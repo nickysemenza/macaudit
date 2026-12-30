@@ -459,6 +459,10 @@ fn summarize_usage(
     (used_by, unchecked)
 }
 
+/// Names what was checked, so the row does not read as proof of no use.
+const NO_USE_FOUND: &str = "No use found in shells or version files; \
+     virtual environments and running programs are not checked";
+
 fn build_detail(
     copy: &RuntimeCopy,
     used_by: &[String],
@@ -473,7 +477,7 @@ fn build_detail(
     if !used_by.is_empty() {
         parts.push(used_by.join("; "));
     } else {
-        parts.push("No use found".into());
+        parts.push(NO_USE_FOUND.into());
     }
     if !unchecked.is_empty() {
         parts.push(format!("not checked: {}", unchecked.join("; ")));

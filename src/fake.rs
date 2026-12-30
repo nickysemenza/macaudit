@@ -1849,7 +1849,9 @@ fn runtimes_fixtures() -> Vec<Finding> {
             path,
             format!("{manager} {runtime} {version}"),
         )
-        .detail(format!("{version} — No use found — {size} bytes on disk"))
+        .detail(format!(
+            "{version} — No use found in shells or version files — {size} bytes on disk"
+        ))
         .path(path)
         .size(size)
         .severity(Severity::Info)
@@ -1899,7 +1901,7 @@ fn runtimes_fixtures() -> Vec<Finding> {
             "/Users/dev/.rustup/toolchains/stable-aarch64-apple-darwin",
             "rustup rust stable-aarch64-apple-darwin",
         )
-        .detail("stable-aarch64-apple-darwin — No use found — 1288490188 bytes on disk")
+        .detail("stable-aarch64-apple-darwin — No use found in shells or version files — 1288490188 bytes on disk")
         .path("/Users/dev/.rustup/toolchains/stable-aarch64-apple-darwin")
         .size(GIB + 200 * MIB)
         .severity(Severity::Info)
