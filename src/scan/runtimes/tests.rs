@@ -411,7 +411,7 @@ async fn homebrew_uv_rustup_and_shims_are_discovered_with_honest_status() {
         .unwrap();
     assert!(pyenv
         .detail
-        .contains("picked by zsh (terminal) (via pyenv shim)"));
+        .contains("zsh (terminal) may pick it through the pyenv shim"));
     assert!(pyenv
         .detail
         .contains("not checked: shell PATH probes incomplete"));
@@ -451,6 +451,16 @@ async fn manager_defaults_report_on_matching_copy() {
 
     mk_exe(&tmp.path().join(".pyenv/versions/3.12.4/bin/python3"));
     std::fs::write(tmp.path().join(".pyenv/version"), "3.12.4\n").unwrap();
+    // The same version from another manager is not pyenv's default.
+    mk_exe(
+        &tmp.path()
+            .join(".local/share/uv/python/cpython-3.12.4-macos-aarch64-none/bin/python3"),
+    );
+    // A plain tool from mise is not a language runtime.
+    mk_exe(
+        &tmp.path()
+            .join(".local/share/mise/installs/ripgrep/14.1.0/bin/rg"),
+    );
 
     let (ctx, mut rx) = ctx_with(
         &tmp,
@@ -459,6 +469,12 @@ async fn manager_defaults_report_on_matching_copy() {
     );
     RuntimesScanner::default().scan(ctx).await.unwrap();
     let findings = drain(&mut rx).await;
+    assert!(!findings.iter().any(|f| f.title.contains("ripgrep")));
+    let uv = findings
+        .iter()
+        .find(|f| f.meta_str("manager") == Some("uv"))
+        .unwrap();
+    assert!(!uv.detail.contains("default"), "{}", uv.detail);
 
     let node = findings
         .iter()

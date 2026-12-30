@@ -194,7 +194,8 @@ struct Pin {
     project: PathBuf,
     runtime: String,
     spec: String,
-    is_default: bool,
+    /// Managers this default belongs to; `None` for a project pin.
+    default_of: Option<&'static [&'static str]>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -388,12 +389,12 @@ fn collect_manager_defaults(
 ) {
     let home = &paths.home;
     let default_proj = Path::new("manager default");
-    let mut add = |runtime: &str, version: String| {
+    let mut add = |manager: &'static [&'static str], runtime: &str, version: String| {
         out.push(Pin {
             project: default_proj.to_path_buf(),
             runtime: runtime.into(),
             spec: version,
-            is_default: true,
+            default_of: Some(manager),
         });
     };
 
@@ -406,7 +407,7 @@ fn collect_manager_defaults(
                 if cur.is_empty() {
                     break;
                 }
-                add("node", cur.clone());
+                add(&["nvm"], "node", cur.clone());
                 if cur.contains('/') || cur.contains("..") {
                     break;
                 }
@@ -436,7 +437,7 @@ fn collect_manager_defaults(
         Ok(Some(text)) => {
             for version in text.split_whitespace() {
                 if !version.starts_with('#') {
-                    add("python", version.into());
+                    add(&["pyenv"], "python", version.into());
                 }
             }
         }
@@ -455,7 +456,7 @@ fn collect_manager_defaults(
                         .map(str::trim)
                         .filter(|s| !s.is_empty());
                     if let Some(v) = ver {
-                        add("node", v.to_string());
+                        add(&["volta"], "node", v.to_string());
                     } else {
                         errors.record_runtime("node");
                     }
@@ -482,7 +483,7 @@ fn collect_manager_defaults(
         errors,
     );
     for p in &mut out[uv_start..] {
-        p.is_default = true;
+        p.default_of = Some(&["uv"]);
     }
 
     // asdf / mise global ~/.tool-versions
@@ -495,7 +496,7 @@ fn collect_manager_defaults(
         errors,
     );
     for p in &mut out[tv_start..] {
-        p.is_default = true;
+        p.default_of = Some(&["mise", "asdf"]);
     }
 
     // mise global config files
@@ -504,7 +505,7 @@ fn collect_manager_defaults(
         let start = out.len();
         read_mise_toml(mise_source, default_proj, &cfg, out, errors);
         for p in &mut out[start..] {
-            p.is_default = true;
+            p.default_of = Some(&["mise"]);
         }
     }
 }
@@ -554,7 +555,7 @@ fn read_version_file(
                 project: project.to_path_buf(),
                 runtime: runtime.into(),
                 spec: token.to_string(),
-                is_default: false,
+                default_of: None,
             });
         }
     }
@@ -588,7 +589,7 @@ fn read_tool_versions(
                 project: project.to_path_buf(),
                 runtime: runtime.clone(),
                 spec: ver.to_string(),
-                is_default: false,
+                default_of: None,
             });
         }
     }
@@ -647,7 +648,7 @@ fn read_mise_toml(
                     project: project.to_path_buf(),
                     runtime: runtime.clone(),
                     spec: ver,
-                    is_default: false,
+                    default_of: None,
                 });
             }
         }
@@ -677,7 +678,7 @@ fn parse_rust_toolchain_toml_text(
             project: project.to_path_buf(),
             runtime: "rust".into(),
             spec: ch.to_string(),
-            is_default: false,
+            default_of: None,
         });
     }
 }
@@ -727,7 +728,7 @@ fn read_rust_toolchain(
             project: project.to_path_buf(),
             runtime: "rust".into(),
             spec: trimmed.to_string(),
-            is_default: false,
+            default_of: None,
         });
     }
 }
@@ -773,7 +774,7 @@ fn read_package_json(
                     project: project.to_path_buf(),
                     runtime: runtime.into(),
                     spec: ver.to_string(),
-                    is_default: false,
+                    default_of: None,
                 });
             }
         }
@@ -793,7 +794,7 @@ fn read_package_json(
                     project: project.to_path_buf(),
                     runtime,
                     spec: v.to_string(),
-                    is_default: false,
+                    default_of: None,
                 });
             }
         }
@@ -809,7 +810,7 @@ fn read_package_json(
                     project: project.to_path_buf(),
                     runtime: rt.into(),
                     spec: spec.to_string(),
-                    is_default: false,
+                    default_of: None,
                 });
             }
         }
@@ -835,17 +836,21 @@ impl RuntimePins {
 
     pub(crate) fn matching(
         &self,
+        manager: &str,
         runtime: &str,
         version: &str,
         aliases: &[String],
     ) -> Vec<MatchedPin> {
         let mut matched: Vec<MatchedPin> = Vec::new();
         for pin in &self.pins {
+            if pin.default_of.is_some_and(|m| !m.contains(&manager)) {
+                continue;
+            }
             if pin.runtime == runtime && pin_matches(runtime, version, aliases, &pin.spec) {
                 matched.push(MatchedPin {
                     project: pin.project.clone(),
                     spec: pin.spec.clone(),
-                    is_default: pin.is_default,
+                    is_default: pin.default_of.is_some(),
                 });
             }
         }

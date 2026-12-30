@@ -49,6 +49,7 @@ fn detail(f: &Finding, m: &mut MetaView<'_>, _ctx: &DetailCtx) -> Vec<Field> {
     out.extend(kv_str(m, "formula", "Formula"));
     out.extend(kv_list(m, "aliases", "Aliases"));
     out.extend(kv_list(m, "picked_by", "Picked by"));
+    out.extend(kv_list(m, "shim_shells", "May pick it through a shim"));
     out.extend(kv_list(m, "pinned_by", "Pinned by"));
     out.extend(kv_list(m, "used_by", "Used by"));
     out.extend(kv_list(m, "unchecked", "Not checked"));
@@ -64,15 +65,19 @@ fn detail(f: &Finding, m: &mut MetaView<'_>, _ctx: &DetailCtx) -> Vec<Field> {
             for copy in copies {
                 let mgr = copy.get("manager").and_then(|v| v.as_str()).unwrap_or("?");
                 let ver = copy.get("version").and_then(|v| v.as_str()).unwrap_or("?");
-                let picked: Vec<&str> = copy
-                    .get("picked_by")
-                    .and_then(|v| v.as_array())
-                    .map(|a| a.iter().filter_map(|x| x.as_str()).collect())
-                    .unwrap_or_default();
-                let picked_str = if picked.is_empty() {
-                    "not picked".to_string()
-                } else {
+                let shells = |key: &str| -> Vec<&str> {
+                    copy.get(key)
+                        .and_then(|v| v.as_array())
+                        .map(|a| a.iter().filter_map(|x| x.as_str()).collect())
+                        .unwrap_or_default()
+                };
+                let (picked, shim) = (shells("picked_by"), shells("shim_shells"));
+                let picked_str = if !picked.is_empty() {
                     format!("picked by {}", picked.join(", "))
+                } else if !shim.is_empty() {
+                    format!("{} may pick it through a shim", shim.join(", "))
+                } else {
+                    "not picked".to_string()
                 };
                 out.push(kv(format!("{mgr} {ver}"), picked_str));
             }

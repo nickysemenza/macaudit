@@ -5,8 +5,7 @@
 //! macaudit never removes language runtimes. Each row lists a discovered copy,
 //! its on-disk size, which shells pick it, matching project pins or manager
 //! defaults, and cross-manager duplicates. When nothing is found using a copy,
-//! the row says "No use found" (never claiming it is safe to remove or printing
-//! an uninstall command).
+//! the row says which checks found no use, never that it is safe to remove.
 
 mod discover;
 mod pins;
@@ -41,9 +40,11 @@ impl RuntimesScanner {
 
 #[derive(Clone, Debug, Default)]
 struct ShellPickInfo {
+    /// Shells whose `PATH` runs this copy.
     picked_by: Vec<String>,
-    direct_picked_by: Vec<String>,
-    via_shim: bool,
+    /// Shells that reach the copy's manager through a shim. The project or the
+    /// manager's default decides the version, so this copy may not be the one.
+    shim_shells: Vec<String>,
 }
 
 fn path_under(path: &Path, root: &Path) -> bool {
@@ -148,13 +149,10 @@ fn evaluate_shell_picks(
     env: &ManagerEnv,
 ) -> ShellPickInfo {
     let mut picked: BTreeSet<String> = BTreeSet::new();
-    let mut direct: BTreeSet<String> = BTreeSet::new();
-    let mut via_shim = false;
+    let mut shim: BTreeSet<String> = BTreeSet::new();
 
     for probe in probes.picking(&copy.command, &copy.root) {
-        let label = probe.label();
-        picked.insert(label.clone());
-        direct.insert(label);
+        picked.insert(probe.label());
     }
 
     for probe in &probes.probes {
@@ -178,24 +176,21 @@ fn evaluate_shell_picks(
                 .is_some_and(|r| r.is_default == Some(true) || r.is_active == Some(true));
             if active_or_default {
                 picked.insert(probe.label());
-                via_shim = true;
             }
-        } else {
-            picked.insert(probe.label());
-            via_shim = true;
+        } else if !picked.contains(&probe.label()) {
+            shim.insert(probe.label());
         }
     }
 
     ShellPickInfo {
         picked_by: picked.into_iter().collect(),
-        direct_picked_by: direct.into_iter().collect(),
-        via_shim,
+        shim_shells: shim.into_iter().collect(),
     }
 }
 
 struct EvaluatedCopy {
     copy: RuntimeCopy,
-    picked_by: Vec<String>,
+    pick: ShellPickInfo,
 }
 
 #[async_trait]
@@ -232,7 +227,8 @@ impl Scanner for RuntimesScanner {
             }
             let size_bytes = measure_copy(&ctx, &copy.root).await;
             let pick = evaluate_shell_picks(&copy, &probes, &ctx.paths, &ctx.config.tools, &env);
-            let matched_pins = project_pins.matching(&copy.runtime, &copy.version, &copy.aliases);
+            let matched_pins =
+                project_pins.matching(&copy.manager, &copy.runtime, &copy.version, &copy.aliases);
             let pins_incomplete = project_pins.incompleteness_for(&copy.runtime);
 
             let (used_by, unchecked) = summarize_usage(
@@ -260,6 +256,9 @@ impl Scanner for RuntimesScanner {
             meta.insert("version".into(), json!(copy.version));
             meta.insert("aliases".into(), json!(copy.aliases));
             meta.insert("picked_by".into(), json!(pick.picked_by));
+            if !pick.shim_shells.is_empty() {
+                meta.insert("shim_shells".into(), json!(pick.shim_shells));
+            }
             meta.insert("size_bytes".into(), json!(size_bytes));
             meta.insert("complete".into(), json!(size_bytes.is_some()));
 
@@ -303,10 +302,7 @@ impl Scanner for RuntimesScanner {
                 by_runtime
                     .entry(copy.runtime.clone())
                     .or_default()
-                    .push(EvaluatedCopy {
-                        copy,
-                        picked_by: pick.picked_by,
-                    });
+                    .push(EvaluatedCopy { copy, pick });
             }
         }
 
@@ -323,8 +319,8 @@ impl Scanner for RuntimesScanner {
             let copy_descriptions: Vec<String> = copies
                 .iter()
                 .map(|c| {
-                    let who = if !c.picked_by.is_empty() {
-                        format!("picked by {}", c.picked_by.join(", "))
+                    let who = if let Some(text) = shell_text(&c.copy, &c.pick) {
+                        text
                     } else if probes_complete {
                         "not picked by any shell".to_string()
                     } else {
@@ -340,7 +336,8 @@ impl Scanner for RuntimesScanner {
                         "manager": c.copy.manager,
                         "version": c.copy.version,
                         "path": c.copy.root,
-                        "picked_by": c.picked_by,
+                        "picked_by": c.pick.picked_by,
+                        "shim_shells": c.pick.shim_shells,
                     })
                 })
                 .collect();
@@ -371,6 +368,21 @@ impl Scanner for RuntimesScanner {
         );
         Ok(())
     }
+}
+
+fn shell_text(copy: &RuntimeCopy, pick: &ShellPickInfo) -> Option<String> {
+    let mut parts = Vec::new();
+    if !pick.picked_by.is_empty() {
+        parts.push(format!("picked by {}", pick.picked_by.join(", ")));
+    }
+    if !pick.shim_shells.is_empty() {
+        parts.push(format!(
+            "{} may pick it through the {} shim",
+            pick.shim_shells.join(", "),
+            copy.manager
+        ));
+    }
+    (!parts.is_empty()).then(|| parts.join("; "))
 }
 
 fn summarize_usage(
@@ -410,24 +422,16 @@ fn summarize_usage(
             }
             if r.is_default == Some(false)
                 && r.is_active == Some(false)
-                && !pick.direct_picked_by.is_empty()
+                && !pick.picked_by.is_empty()
             {
-                used_by.push(format!("picked by {}", pick.direct_picked_by.join(", ")));
+                used_by.push(format!("picked by {}", pick.picked_by.join(", ")));
             }
             if !r.overrides.is_empty() {
                 used_by.push(format!("rustup override ({})", r.overrides.join(", ")));
             }
         }
-    } else if !pick.picked_by.is_empty() {
-        if pick.via_shim {
-            used_by.push(format!(
-                "picked by {} (via {} shim)",
-                pick.picked_by.join(", "),
-                copy.manager
-            ));
-        } else {
-            used_by.push(format!("picked by {}", pick.picked_by.join(", ")));
-        }
+    } else {
+        used_by.extend(shell_text(copy, pick));
     }
 
     let defaults: Vec<String> = matched_pins

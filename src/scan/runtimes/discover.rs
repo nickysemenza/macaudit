@@ -150,6 +150,10 @@ pub(crate) struct RustupMeta {
 }
 
 /// Normalize a runtime/plugin name to `(canonical_runtime, probe_command)`.
+const LANGUAGE_RUNTIMES: &[&str] = &[
+    "node", "python", "bun", "go", "ruby", "deno", "java", "rust",
+];
+
 pub(crate) fn normalize_runtime(raw: &str) -> (String, String) {
     let lower = raw.to_ascii_lowercase();
     match lower.as_str() {
@@ -625,6 +629,11 @@ fn collect_multi_runtime_manager(manager: &str, installs_dir: &Path, out: &mut V
             .file_name()
             .map(|s| s.to_string_lossy().to_string())
             .unwrap_or_default();
+        // These managers also install plain tools (ripgrep, jq). Their command
+        // names are unknown here, so a "no use found" row could be wrong.
+        if !LANGUAGE_RUNTIMES.contains(&normalize_runtime(&raw_tool).0.as_str()) {
+            continue;
+        }
         collect_versions_dir(manager, &raw_tool, &rd, out);
     }
 }
