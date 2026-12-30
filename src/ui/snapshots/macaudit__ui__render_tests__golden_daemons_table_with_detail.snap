@@ -1,6 +1,5 @@
 ---
 source: src/ui/render_tests.rs
-assertion_line: 160
 expression: "render(&mut app, 160, 44)"
 ---
 " 1  Health        8      │┌ Daemons · 7 ───────────────────────────────────────────────────────────────────────┐│ Detail                                        "
@@ -12,7 +11,7 @@ expression: "render(&mut app, 160, 44)"
 " 7  App space     9      ││   homebrew.mxcl.postgresql user     running   /opt/homebrew/opt/…ql@16/bin/postgres││                                               "
 "▸8  Daemons       7      ││   com.adobe.acc.installer… library  stopped   /Library/Applicati…obe Creative Cloud││Path                                           "
 " 9  Shell         9      ││!  com.oldvendor.uninstall… user     stopped   /Library/Applicati…t/OldVendor/helper││  /Library/LaunchDaemons/com.microsoft.autoupda"
-" 0  Runtimes      7  1.2G││                                                                                    ││te.helper.plist                                "
+" 0  Runtimes      7      ││                                                                                    ││te.helper.plist                                "
 "    Docker        6  4.3G││                                                                                    ││Severity     info                              "
 "    Ports         6      ││                                                                                    ││                                               "
 "    Git           7      ││                                                                                    ││Details                                        "

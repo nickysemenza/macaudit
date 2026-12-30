@@ -42,7 +42,6 @@ use crate::model::{Finding, FindingId, FindingKind, Guard, RemedyCommand};
 use crate::remedy::{ClipboardOps, PlannedAction, RemedyEngine, TrashOps};
 use crate::runner::CommandRunner;
 use crate::scan::global_tools::{self, launchers, pymeta, shellpath::ShellPath, ProbeCtx};
-use crate::scan::shell_probe::{self, ShellProbes};
 use crate::scan::usage;
 
 const BREW_TIMEOUT: Duration = Duration::from_secs(90);
@@ -328,8 +327,9 @@ fn owner_key(a: &PlannedAction) -> String {
         Some(Guard::ToolInstall { identity_key, .. }) => identity_key.clone(),
         Some(Guard::Launcher { owner_key, .. }) => owner_key.clone(),
         Some(Guard::PipPackage { site, name, .. }) => format!("pip:{}:{name}", site.display()),
-        Some(Guard::IdlePath { .. } | Guard::BrokenLink { .. } | Guard::UnusedRuntime { .. })
-        | None => format!("finding:{}", a.finding_id),
+        Some(Guard::IdlePath { .. } | Guard::BrokenLink { .. }) | None => {
+            format!("finding:{}", a.finding_id)
+        }
     }
 }
 
@@ -347,11 +347,7 @@ fn phase(a: &PlannedAction) -> u8 {
             | RemedyCommand::RevealInFinder { .. }
             | RemedyCommand::Probe { .. },
         ) => 5,
-        (
-            None
-            | Some(Guard::IdlePath { .. } | Guard::BrokenLink { .. } | Guard::UnusedRuntime { .. }),
-            _,
-        ) => 3,
+        (None | Some(Guard::IdlePath { .. } | Guard::BrokenLink { .. }), _) => 3,
     }
 }
 
@@ -679,8 +675,6 @@ fn check_launcher(
 /// only when needed.
 struct UsageEvidence {
     in_use: Result<Arc<usage::InUse>, String>,
-    /// `None` when no action needs them.
-    shells: Option<ShellProbes>,
     spotlight: bool,
     /// Fresh installed-app + running-process inventory captured when any action
     /// has `Guard::IdlePath { bundle_id: Some(..), .. }`.
@@ -695,8 +689,7 @@ impl UsageEvidence {
     ) -> Option<Self> {
         let any =
             |want: fn(&Guard) -> bool| actions.iter().any(|a| a.guard.as_ref().is_some_and(want));
-        let runtimes = any(|g| matches!(g, Guard::UnusedRuntime { .. }));
-        if !runtimes && !any(|g| matches!(g, Guard::IdlePath { .. })) {
+        if !any(|g| matches!(g, Guard::IdlePath { .. })) {
             return None;
         }
         let apps = any(|g| {
@@ -708,20 +701,6 @@ impl UsageEvidence {
                 }
             )
         });
-        // Never the scan's cached probes: the shells may have changed since.
-        let shells = if runtimes {
-            Some(
-                shell_probe::probe_shells(
-                    &deps.runner,
-                    &deps.paths.home,
-                    &shell_probe::installed_shells(),
-                    token,
-                )
-                .await,
-            )
-        } else {
-            None
-        };
         let in_use = usage::capture_in_use(deps.runner.as_ref(), token)
             .await
             .map(Arc::new)
@@ -741,7 +720,6 @@ impl UsageEvidence {
             None
         };
         Some(Self {
-            shells,
             spotlight,
             in_use,
             app_inventory,
@@ -763,32 +741,6 @@ impl UsageEvidence {
             } => Some(
                 self.idle(path, *min_idle_secs, bundle_id.as_deref(), deps, token)
                     .await,
-            ),
-            Guard::UnusedRuntime {
-                root,
-                command,
-                manager,
-                runtime,
-                raw_tool,
-                version,
-                aliases,
-                checked_projects,
-            } => Some(
-                self.unused(
-                    &crate::scan::runtimes::RuntimeGuardTarget {
-                        root: root.clone(),
-                        command: command.clone(),
-                        manager: manager.clone(),
-                        runtime: runtime.clone(),
-                        raw_tool: raw_tool.clone(),
-                        version: version.clone(),
-                        aliases: aliases.clone(),
-                        checked_projects: checked_projects.clone(),
-                    },
-                    deps,
-                    token,
-                )
-                .await,
             ),
             _ => None,
         }
@@ -835,32 +787,6 @@ impl UsageEvidence {
         .await
         .map_err(|e| format!("could not inspect the folder: {e}"))?
         .map(|_| ())
-    }
-
-    async fn unused(
-        &self,
-        target: &crate::scan::runtimes::RuntimeGuardTarget,
-        deps: &ExecDeps,
-        token: &CancellationToken,
-    ) -> Result<(), String> {
-        let shells = self
-            .shells
-            .clone()
-            .ok_or("could not check every shell's PATH")?;
-        let in_use = match &self.in_use {
-            Ok(u) => Ok(u.as_ref()),
-            Err(e) => Err(e.as_str()),
-        };
-        crate::scan::runtimes::still_unused(
-            target,
-            in_use,
-            &shells,
-            &deps.paths,
-            &deps.config.tools,
-            deps.runner.as_ref(),
-            token,
-        )
-        .await
     }
 }
 
@@ -999,7 +925,7 @@ pub async fn preflight_refresh(
                 path,
                 expected_target,
             }) => check_broken_link(path, expected_target),
-            Some(Guard::IdlePath { .. } | Guard::UnusedRuntime { .. }) => {
+            Some(Guard::IdlePath { .. }) => {
                 used.unwrap_or_else(|| Err("no fresh usage evidence".into()))
             }
             Some(Guard::PipPackage {
@@ -1365,8 +1291,8 @@ pub async fn run_batch(
 }
 
 /// Re-evaluate dynamic safety guards immediately before executing one action,
-/// using newly captured evidence (`lsof`, shell probes, installed apps,
-/// symlink/target state) after inventory, probes, and earlier actions.
+/// using newly captured evidence (`lsof`, installed apps,
+/// symlink/target state) after inventory and earlier actions.
 async fn recheck_before_action(
     action: &PlannedAction,
     deps: &ExecDeps,
@@ -1376,7 +1302,7 @@ async fn recheck_before_action(
         return Ok(());
     };
     match guard {
-        Guard::IdlePath { .. } | Guard::UnusedRuntime { .. } => {
+        Guard::IdlePath { path, .. } => {
             let usage = UsageEvidence::capture(std::slice::from_ref(action), deps, token)
                 .await
                 .ok_or_else(|| "no fresh usage evidence".to_string())?;
@@ -1385,10 +1311,6 @@ async fn recheck_before_action(
                 .await
                 .unwrap_or_else(|| Err("no fresh usage evidence".into()))?;
             // The checks above take seconds, so look for open files once more.
-            let (Guard::IdlePath { path, .. } | Guard::UnusedRuntime { root: path, .. }) = guard
-            else {
-                return Ok(());
-            };
             let in_use = usage::capture_in_use(deps.runner.as_ref(), token)
                 .await
                 .map_err(|e| format!("could not check open files: {e:#}"))?;
@@ -1950,23 +1872,6 @@ mod tests {
             (
                 quiet(),
                 action(
-                    &dir,
-                    Guard::UnusedRuntime {
-                        root: dir.clone(),
-                        command: "bun".into(),
-                        manager: Some("standalone".into()),
-                        runtime: Some("bun".into()),
-                        raw_tool: Some("bun".into()),
-                        version: Some("unknown".into()),
-                        aliases: Vec::new(),
-                        checked_projects: Vec::new(),
-                    },
-                ),
-                "every shell",
-            ),
-            (
-                quiet(),
-                action(
                     &link,
                     Guard::BrokenLink {
                         path: link.clone(),
@@ -2244,9 +2149,7 @@ mod tests {
         struct DynamicRunner {
             activated: Arc<AtomicBool>,
             lsof_calls: Arc<AtomicUsize>,
-            shell_probe_calls: Arc<AtomicUsize>,
             open_file: PathBuf,
-            runtime_bin_dir: PathBuf,
         }
         #[async_trait::async_trait]
         impl CommandRunner for DynamicRunner {
@@ -2268,21 +2171,6 @@ mod tests {
                         .run(program, args, token)
                         .await;
                 }
-                if program == "/usr/bin/env" {
-                    self.shell_probe_calls.fetch_add(1, Ordering::SeqCst);
-                    let body = if self.activated.load(Ordering::SeqCst) {
-                        format!(
-                            "\n__MACAUDIT_PATH__{}:/usr/bin\n",
-                            self.runtime_bin_dir.display()
-                        )
-                    } else {
-                        "\n__MACAUDIT_PATH__/usr/bin:/bin\n".to_string()
-                    };
-                    return MockCommandRunner::new()
-                        .on(program, args, &body)
-                        .run(program, args, token)
-                        .await;
-                }
                 anyhow::bail!("unexpected command {program} {args:?}")
             }
         }
@@ -2291,7 +2179,7 @@ mod tests {
         let home = tmp.path().canonicalize().unwrap();
 
         // Action 0: dangling Launcher that sorts first and triggers mutations
-        // before every subsequent guarded action (Launcher, IdlePath, BrokenLink, UnusedRuntime).
+        // before every subsequent guarded action (Launcher, IdlePath, BrokenLink).
         let trigger_target = home.join("00-trigger-missing");
         let trigger_link = home.join("00-trigger-link");
         std::os::unix::fs::symlink(&trigger_target, &trigger_link).unwrap();
@@ -2316,17 +2204,6 @@ mod tests {
         let launcher_target = home.join("04-launcher-target");
         let launcher_link = home.join("04-launcher-link");
         std::os::unix::fs::symlink(&launcher_target, &launcher_link).unwrap();
-
-        // Action 5: UnusedRuntime whose binary gets picked up by fresh shell probes after Action 0.
-        let runtime_bin = home.join(".bun/bin");
-        std::fs::create_dir_all(&runtime_bin).unwrap();
-        let runtime_exe = runtime_bin.join("bun");
-        let runtime_root = runtime_exe.clone();
-        std::fs::write(&runtime_exe, "#!/bin/sh\n").unwrap();
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&runtime_exe, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
 
         let f0 = Finding::new(FindingKind::GlobalTool, "00-trigger", "00-trigger")
             .path(trigger_link.clone())
@@ -2409,43 +2286,19 @@ mod tests {
                     owner_key: "04-launcher".into(),
                 }),
             );
-        let f5 = Finding::new(FindingKind::CacheDir, "05-runtime", "05-runtime")
-            .path(runtime_root.clone())
-            .remedy(
-                Remedy::new(
-                    "Trash",
-                    RemedyCommand::Trash {
-                        path: runtime_root.clone(),
-                    },
-                )
-                .destructive()
-                .guard(Guard::UnusedRuntime {
-                    root: runtime_root.clone(),
-                    command: "bun".into(),
-                    manager: Some("standalone".into()),
-                    runtime: Some("bun".into()),
-                    raw_tool: Some("bun".into()),
-                    version: Some("unknown".into()),
-                    aliases: Vec::new(),
-                    checked_projects: Vec::new(),
-                }),
-            );
 
-        let all = [f0, f1, f2, f3, f4, f5];
+        let all = [f0, f1, f2, f3, f4];
         let actions: Vec<PlannedAction> = all.iter().map(|f| plan(f, 0)).collect();
         let current: BTreeMap<FindingId, Finding> = all.into_iter().map(|f| (f.id, f)).collect();
         let confirmed = preflight_static(&actions, &current);
-        assert_eq!(confirmed.ok.len(), 6, "{confirmed:?}");
+        assert_eq!(confirmed.ok.len(), 5, "{confirmed:?}");
 
         let activated = Arc::new(AtomicBool::new(false));
         let lsof_calls = Arc::new(AtomicUsize::new(0));
-        let shell_probe_calls = Arc::new(AtomicUsize::new(0));
         let runner = Arc::new(DynamicRunner {
             activated: activated.clone(),
             lsof_calls: lsof_calls.clone(),
-            shell_probe_calls: shell_probe_calls.clone(),
             open_file: held_file.clone(),
-            runtime_bin_dir: runtime_bin.clone(),
         });
 
         let act_flag = activated.clone();
@@ -2477,7 +2330,7 @@ mod tests {
         };
         assert_eq!(
             preflight.ok.len(),
-            6,
+            5,
             "everything was removable when the batch started: {:?}",
             preflight.refused
         );
@@ -2489,14 +2342,14 @@ mod tests {
         );
         assert_eq!(
             report.refused.len(),
-            5,
-            "all five guarded actions must be refused on fresh pre-action recheck: {:?}",
+            4,
+            "all four guarded actions must be refused on fresh pre-action recheck: {:?}",
             report.refused
         );
         assert_eq!(
             *trash.calls.lock().unwrap(),
             vec![trigger_link],
-            "none of the five guarded targets may be trashed"
+            "none of the four guarded targets may be trashed"
         );
         let reasons: Vec<&str> = report.refused.iter().map(|r| r.reason.as_str()).collect();
         assert!(
@@ -2516,19 +2369,9 @@ mod tests {
             "{reasons:?}"
         );
         assert!(
-            reasons
-                .iter()
-                .any(|r| r.contains("picked by") || r.contains("PATH")),
-            "{reasons:?}"
-        );
-        assert!(
-            lsof_calls.load(Ordering::SeqCst) >= 4,
-            "expected fresh lsof before each guarded action (1 preflight + 3 actions), got {}",
+            lsof_calls.load(Ordering::SeqCst) >= 3,
+            "expected fresh lsof before each IdlePath action (1 preflight + 2 actions), got {}",
             lsof_calls.load(Ordering::SeqCst)
-        );
-        assert!(
-            shell_probe_calls.load(Ordering::SeqCst) > shell_probe::installed_shells().len() * 2,
-            "expected fresh shell probes before UnusedRuntime action"
         );
     }
 

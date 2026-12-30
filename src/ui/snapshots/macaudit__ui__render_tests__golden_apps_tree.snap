@@ -1,6 +1,5 @@
 ---
 source: src/ui/render_tests.rs
-assertion_line: 120
 expression: "render(&mut app, 150, 44)"
 ---
 " 1  Health        8      │┌ Apps · 8 ─────────────────────────────────────────────────────────────────────┐│ Detail                                   "
@@ -12,7 +11,7 @@ expression: "render(&mut app, 150, 44)"
 " 7  App space     9      ││     Slack 4.36.0            4.36.0       cask       universal /Applic…lack.app││                                          "
 " 8  Daemons       7      ││▾  Unmanaged (Applications)…                                                   ││Details                                   "
 " 9  Shell         9      ││     iTerm 3.4.20  ⚠ cask: … 3.4.20       unmanaged  universal /Applic…Term.app││Bundle id      com.apple.dt.Xcode         "
-" 0  Runtimes      7  1.2G││     LegacyPhotoEditor 1.0   1.0          unmanaged  intel     /Applic…itor.app││Version        15.3                       "
+" 0  Runtimes      7      ││     LegacyPhotoEditor 1.0   1.0          unmanaged  intel     /Applic…itor.app││Version        15.3                       "
 "    Docker        6  4.3G││▾  Unmanaged (helpers & oth…                                                   ││Source         app_store                  "
 "    Ports         6      ││     VendorHelper 2.1        2.1          unmanaged  universal /Librar…lper.app││Group          App Store                  "
 "    Git           7      ││▾  User  (1)                                                                   ││Obtained from  mac_app_store              "

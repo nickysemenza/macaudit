@@ -220,7 +220,9 @@ pub fn dry_run_selection<'a>(
                     .and_then(|v| v.as_str()),
                 Some("broken") | Some("duplicate") | Some("shadowed") | Some("orphan")
             ),
-            FindingKind::CommandResolution | FindingKind::ToolCoverage => false,
+            FindingKind::CommandResolution
+            | FindingKind::ToolCoverage
+            | FindingKind::RuntimeVersion => false,
             _ => true,
         }
     };

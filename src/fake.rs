@@ -1839,9 +1839,9 @@ fn shell_env_fixtures() -> Vec<Finding> {
     ]
 }
 
-/// Mirrors `src/scan/runtimes.rs`: RuntimeVersion meta manager/runtime/
-/// version/size_bytes (Trash remedy), a rustup toolchain, and one
-/// multi-manager conflict finding.
+/// Mirrors `src/scan/runtimes/`: review-only RuntimeVersion findings with
+/// manager/runtime/version/size_bytes, a rustup toolchain, and one
+/// multi-manager duplicate finding.
 fn runtimes_fixtures() -> Vec<Finding> {
     let version = |path: &str, manager: &str, runtime: &str, version: &str, size: u64| {
         Finding::new(
@@ -1849,14 +1849,13 @@ fn runtimes_fixtures() -> Vec<Finding> {
             path,
             format!("{manager} {runtime} {version}"),
         )
-        .detail(format!("{version} — {size} bytes on disk"))
+        .detail(format!("{version} — No use found — {size} bytes on disk"))
         .path(path)
         .size(size)
         .severity(Severity::Info)
         .meta(json!({
             "manager": manager, "runtime": runtime, "version": version, "size_bytes": size,
         }))
-        .remedy(trash(path, Some(size)))
     };
 
     vec![
@@ -1900,13 +1899,10 @@ fn runtimes_fixtures() -> Vec<Finding> {
             "/Users/dev/.rustup/toolchains/stable-aarch64-apple-darwin",
             "rustup rust stable-aarch64-apple-darwin",
         )
-        .detail(
-            "stable-aarch64-apple-darwin — not the active default toolchain; consider \
-             `rustup toolchain uninstall stable-aarch64-apple-darwin` if unused",
-        )
+        .detail("stable-aarch64-apple-darwin — No use found — 1288490188 bytes on disk")
         .path("/Users/dev/.rustup/toolchains/stable-aarch64-apple-darwin")
         .size(GIB + 200 * MIB)
-        .severity(Severity::Reclaimable)
+        .severity(Severity::Info)
         .meta(json!({
             "manager": "rustup", "runtime": "rust", "version": "stable-aarch64-apple-darwin",
             "size_bytes": GIB + 200 * MIB, "is_default": false,

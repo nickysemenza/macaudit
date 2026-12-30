@@ -475,30 +475,6 @@ pub enum Guard {
         path: PathBuf,
         expected_target: PathBuf,
     },
-    /// A runtime copy offered because nothing uses it: re-validated right
-    /// before removal with the same policy the scan uses (install identity,
-    /// manager root resolution, shell picks including shims, manager defaults,
-    /// rustup active/default/overrides, Bun globals, references, sibling
-    /// aliases, recorded project pins/venvs, and open files).
-    ///
-    /// Optional identity fields default to `None` so older saved plans
-    /// deserialize cleanly and fail closed rather than panicking.
-    UnusedRuntime {
-        root: PathBuf,
-        command: String,
-        #[serde(default)]
-        manager: Option<String>,
-        #[serde(default)]
-        runtime: Option<String>,
-        #[serde(default)]
-        raw_tool: Option<String>,
-        #[serde(default)]
-        version: Option<String>,
-        #[serde(default)]
-        aliases: Vec<String>,
-        #[serde(default)]
-        checked_projects: Vec<PathBuf>,
-    },
 }
 
 /// The concrete thing a remedy does. Every path/arg comes from the scan itself.
@@ -903,6 +879,49 @@ mod tests {
         assert_eq!(v["guard"]["kind"], "tool_install");
         let back: Remedy = serde_json::from_value(v).unwrap();
         assert_eq!(back, g);
+    }
+
+    #[test]
+    fn saved_plan_with_removed_unused_runtime_guard_is_refused() {
+        let remedy_json = serde_json::json!({
+            "label": "Move to Trash",
+            "command": { "type": "trash", "path": "/Users/dev/.nvm/versions/node/v20.11.0" },
+            "reclaims_bytes": 1234,
+            "destructive": true,
+            "guard": {
+                "kind": "unused_runtime",
+                "root": "/Users/dev/.nvm/versions/node/v20.11.0",
+                "command": "node",
+                "manager": "nvm",
+                "runtime": "node",
+                "raw_tool": "node",
+                "version": "v20.11.0",
+                "aliases": [],
+                "checked_projects": []
+            }
+        });
+        assert!(
+            serde_json::from_value::<Remedy>(remedy_json).is_err(),
+            "saved remedy naming removed unused_runtime guard must fail deserialization"
+        );
+
+        let plan_json = serde_json::json!({
+            "finding_id": FindingId::new(FindingKind::RuntimeVersion, "/Users/dev/.nvm/versions/node/v20.11.0"),
+            "label": "Move to Trash",
+            "command": { "type": "trash", "path": "/Users/dev/.nvm/versions/node/v20.11.0" },
+            "rendered": "trash /Users/dev/.nvm/versions/node/v20.11.0",
+            "destructive": true,
+            "reclaims_bytes": 1234,
+            "guard": {
+                "kind": "unused_runtime",
+                "root": "/Users/dev/.nvm/versions/node/v20.11.0",
+                "command": "node"
+            }
+        });
+        assert!(
+            serde_json::from_value::<crate::remedy::PlannedAction>(plan_json).is_err(),
+            "saved PlannedAction naming removed unused_runtime guard must be refused, not loaded without a guard"
+        );
     }
 
     #[test]

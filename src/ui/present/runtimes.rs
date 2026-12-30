@@ -50,22 +50,11 @@ fn detail(f: &Finding, m: &mut MetaView<'_>, _ctx: &DetailCtx) -> Vec<Field> {
     out.extend(kv_list(m, "aliases", "Aliases"));
     out.extend(kv_list(m, "picked_by", "Picked by"));
     out.extend(kv_list(m, "pinned_by", "Pinned by"));
+    out.extend(kv_list(m, "used_by", "Used by"));
+    out.extend(kv_list(m, "unchecked", "Not checked"));
     out.extend(kv_list(m, "overridden_by", "Overrides"));
     out.extend(kv_bool(m, "is_default", "Default toolchain"));
     out.extend(kv_bool(m, "is_active", "Active toolchain"));
-    if let Some(total) = m.bytes("total_bytes") {
-        out.push(kv("Total size", total));
-    }
-    if let Some(ext) = m.u64("externally_linked_bytes") {
-        if ext > 0 {
-            out.push(kv_styled(
-                "Hard-linked outside",
-                format!("{} (excluded from reclaimable bytes)", fmt::bytes(ext)),
-                ratatui::style::Color::Yellow,
-            ));
-        }
-    }
-    out.extend(kv_str(m, "kept_because", "Kept because"));
     out.extend(kv_list(m, "managers", "Managers present"));
     if let Some(copies) = f.meta.get("copies").and_then(|v| v.as_array()) {
         m.skip("copies");

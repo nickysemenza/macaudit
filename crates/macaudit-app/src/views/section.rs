@@ -404,7 +404,7 @@ fn finding_row(
     let id = f.id;
     let selected = store.selected_finding == Some(id);
     let marked = store.marked.contains(&id);
-    let has_remedy = !f.remedies.is_empty();
+    let has_remedy = f.kind != FindingKind::RuntimeVersion && !f.remedies.is_empty();
     let theme = *theme;
 
     div()

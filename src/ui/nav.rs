@@ -300,7 +300,7 @@ impl AppState {
     /// resetting the row cursor, scroll window, and detail scroll — the single
     /// path used by keyboard section-switching, digits, and rail clicks.
     /// Out-of-range indices are ignored.
-    pub(super) fn select_section(&mut self, index: usize) {
+    pub(crate) fn select_section(&mut self, index: usize) {
         if index >= ScannerId::ALL.len() {
             return;
         }

@@ -1,6 +1,5 @@
 ---
 source: src/ui/render_tests.rs
-assertion_line: 112
 expression: "render(&mut app, 150, 44)"
 ---
 "▸1  Health        8      │┌ Resource Health ─────────────────────────────────────────────────────────────────────────────────────────────────────────┐"
@@ -12,7 +11,7 @@ expression: "render(&mut app, 150, 44)"
 " 7  App space     9      ││macOS-managed space: 3 local Time Machine snapshots, whose exact bytes macOS does not report, plus other purgeable space  │"
 " 8  Daemons       7      ││it does not itemize)                                                                                                      │"
 " 9  Shell         9      ││                                                                                                                          │"
-" 0  Runtimes      7  1.2G││                                                                                                                          │"
+" 0  Runtimes      7      ││                                                                                                                          │"
 "    Docker        6  4.3G││Attention & active consumers                                                                                              │"
 "    Ports         6      ││• mds_stores (pid 210) — 132.5% CPU · 620.0 MiB resident · root · R                                                       │"
 "    Git           7      ││• Memory pressure — 14.2 GiB used of 16.0 GiB; 2.1 GiB compressed; 82% pressure                                           │"
