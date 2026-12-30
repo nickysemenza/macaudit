@@ -42,7 +42,6 @@ use crate::model::{Finding, FindingId, FindingKind, Guard, RemedyCommand};
 use crate::remedy::{ClipboardOps, PlannedAction, RemedyEngine, TrashOps};
 use crate::runner::CommandRunner;
 use crate::scan::global_tools::{self, launchers, pymeta, shellpath::ShellPath, ProbeCtx};
-use crate::scan::shell_probe::{self, ShellProbes};
 use crate::scan::usage;
 
 const BREW_TIMEOUT: Duration = Duration::from_secs(90);
@@ -328,8 +327,9 @@ fn owner_key(a: &PlannedAction) -> String {
         Some(Guard::ToolInstall { identity_key, .. }) => identity_key.clone(),
         Some(Guard::Launcher { owner_key, .. }) => owner_key.clone(),
         Some(Guard::PipPackage { site, name, .. }) => format!("pip:{}:{name}", site.display()),
-        Some(Guard::IdlePath { .. } | Guard::BrokenLink { .. } | Guard::UnusedRuntime { .. })
-        | None => format!("finding:{}", a.finding_id),
+        Some(Guard::IdlePath { .. } | Guard::BrokenLink { .. }) | None => {
+            format!("finding:{}", a.finding_id)
+        }
     }
 }
 
@@ -347,11 +347,7 @@ fn phase(a: &PlannedAction) -> u8 {
             | RemedyCommand::RevealInFinder { .. }
             | RemedyCommand::Probe { .. },
         ) => 5,
-        (
-            None
-            | Some(Guard::IdlePath { .. } | Guard::BrokenLink { .. } | Guard::UnusedRuntime { .. }),
-            _,
-        ) => 3,
+        (None | Some(Guard::IdlePath { .. } | Guard::BrokenLink { .. }), _) => 3,
     }
 }
 
@@ -654,7 +650,6 @@ fn check_launcher(
         if expect_dangling && exists {
             return Err("launcher target exists again; it is no longer dangling".into());
         }
-        Ok(())
     } else if let Some(l) = launchers::inspect(path) {
         if let Some(exp) = expected_target {
             if l.target.as_deref() != Some(exp) {
@@ -667,19 +662,23 @@ fn check_launcher(
                 ));
             }
         }
-        Ok(())
     } else {
-        Err("launcher is not a symlink or shim any more".into())
+        return Err("launcher is not a symlink or shim any more".into());
     }
+    if expect_dangling {
+        launchers::verify_dangling(path)?;
+    }
+    Ok(())
 }
 
 /// Fresh evidence for the guards that claim something is unused, gathered
-/// once per batch and only when the batch needs it.
+/// only when needed.
 struct UsageEvidence {
     in_use: Result<Arc<usage::InUse>, String>,
-    /// `None` when no action needs them.
-    shells: Option<ShellProbes>,
     spotlight: bool,
+    /// Fresh installed-app + running-process inventory captured when any action
+    /// has `Guard::IdlePath { bundle_id: Some(..), .. }`.
+    app_inventory: Option<Result<crate::attribution::apps::orphans::FreshAppInventory, String>>,
 }
 
 impl UsageEvidence {
@@ -690,8 +689,7 @@ impl UsageEvidence {
     ) -> Option<Self> {
         let any =
             |want: fn(&Guard) -> bool| actions.iter().any(|a| a.guard.as_ref().is_some_and(want));
-        let runtimes = any(|g| matches!(g, Guard::UnusedRuntime { .. }));
-        if !runtimes && !any(|g| matches!(g, Guard::IdlePath { .. })) {
+        if !any(|g| matches!(g, Guard::IdlePath { .. })) {
             return None;
         }
         let apps = any(|g| {
@@ -703,13 +701,17 @@ impl UsageEvidence {
                 }
             )
         });
-        // Never the scan's cached probes: the shells may have changed since.
-        let shells = if runtimes {
+        let in_use = usage::capture_in_use(deps.runner.as_ref(), token)
+            .await
+            .map(Arc::new)
+            .map_err(|e| format!("could not check open files: {e:#}"));
+        let spotlight = apps && usage::spotlight_works(deps.runner.as_ref(), token).await;
+        let app_inventory = if apps {
             Some(
-                shell_probe::probe_shells(
-                    &deps.runner,
-                    &deps.paths.home,
-                    &shell_probe::installed_shells(),
+                crate::attribution::apps::orphans::FreshAppInventory::capture(
+                    &deps.paths,
+                    deps.runner.as_ref(),
+                    in_use.as_ref().ok().map(Arc::as_ref),
                     token,
                 )
                 .await,
@@ -718,12 +720,9 @@ impl UsageEvidence {
             None
         };
         Some(Self {
-            shells,
-            spotlight: apps && usage::spotlight_works(deps.runner.as_ref(), token).await,
-            in_use: usage::capture_in_use(deps.runner.as_ref(), token)
-                .await
-                .map(Arc::new)
-                .map_err(|e| format!("could not check open files: {e:#}")),
+            spotlight,
+            in_use,
+            app_inventory,
         })
     }
 
@@ -743,7 +742,6 @@ impl UsageEvidence {
                 self.idle(path, *min_idle_secs, bundle_id.as_deref(), deps, token)
                     .await,
             ),
-            Guard::UnusedRuntime { root, command } => Some(self.unused(root, command, deps).await),
             _ => None,
         }
     }
@@ -771,6 +769,13 @@ impl UsageEvidence {
                     return Err(format!("{id} is installed at {}", copy.display()));
                 }
             }
+            let fresh_apps = self
+                .app_inventory
+                .as_ref()
+                .ok_or_else(|| "could not refresh installed app inventory".to_string())?
+                .as_ref()
+                .map_err(Clone::clone)?;
+            fresh_apps.verify_uninstalled(path, id)?;
         }
         let in_use = self.in_use.clone()?;
         let (path, token) = (path.to_path_buf(), token.clone());
@@ -783,36 +788,10 @@ impl UsageEvidence {
         .map_err(|e| format!("could not inspect the folder: {e}"))?
         .map(|_| ())
     }
-
-    async fn unused(&self, root: &Path, command: &str, deps: &ExecDeps) -> Result<(), String> {
-        if let Some(held) = self.in_use.as_ref().map_err(Clone::clone)?.holder(root) {
-            return Err(format!("in use by a running process: {}", held.display()));
-        }
-        let shells = self
-            .shells
-            .clone()
-            .ok_or("could not check every shell's PATH")?;
-        let (root, command) = (root.to_path_buf(), command.to_string());
-        let (paths, config) = (deps.paths.clone(), deps.config.clone());
-        tokio::task::spawn_blocking(move || {
-            crate::scan::runtimes::still_unused(&root, &command, &shells, &paths, &config.tools)
-        })
-        .await
-        .map_err(|e| format!("could not check what uses it: {e}"))?
-    }
 }
 
 fn check_broken_link(path: &Path, expected_target: &Path) -> Result<(), String> {
-    let target =
-        std::fs::read_link(path).map_err(|_| format!("{} is no longer a link", path.display()))?;
-    if target != expected_target {
-        return Err(format!("link now points to {}", target.display()));
-    }
-    match std::fs::metadata(path) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(format!("cannot tell whether the target exists: {e}")),
-        Ok(_) => Err("the link's target exists again".into()),
-    }
+    crate::scan::broken_links::verify_broken_link(path, expected_target, Path::new("/Volumes"))
 }
 
 /// Re-check every guard against fresh data right before execution.
@@ -946,7 +925,7 @@ pub async fn preflight_refresh(
                 path,
                 expected_target,
             }) => check_broken_link(path, expected_target),
-            Some(Guard::IdlePath { .. } | Guard::UnusedRuntime { .. }) => {
+            Some(Guard::IdlePath { .. }) => {
                 used.unwrap_or_else(|| Err("no fresh usage evidence".into()))
             }
             Some(Guard::PipPackage {
@@ -1311,6 +1290,51 @@ pub async fn run_batch(
     run_confirmed_batch(confirmed, current, deps, tx, stop).await
 }
 
+/// Re-evaluate dynamic safety guards immediately before executing one action,
+/// using newly captured evidence (`lsof`, installed apps,
+/// symlink/target state) after inventory and earlier actions.
+async fn recheck_before_action(
+    action: &PlannedAction,
+    deps: &ExecDeps,
+    token: &CancellationToken,
+) -> Result<(), String> {
+    let Some(guard) = action.guard.as_ref() else {
+        return Ok(());
+    };
+    match guard {
+        Guard::IdlePath { path, .. } => {
+            let usage = UsageEvidence::capture(std::slice::from_ref(action), deps, token)
+                .await
+                .ok_or_else(|| "no fresh usage evidence".to_string())?;
+            usage
+                .verdict(guard, deps, token)
+                .await
+                .unwrap_or_else(|| Err("no fresh usage evidence".into()))?;
+            // The checks above take seconds, so look for open files once more.
+            let in_use = usage::capture_in_use(deps.runner.as_ref(), token)
+                .await
+                .map_err(|e| format!("could not check open files: {e:#}"))?;
+            match in_use.holder(path) {
+                Some(held) => Err(format!("in use by a running process: {}", held.display())),
+                None => Ok(()),
+            }
+        }
+        Guard::BrokenLink {
+            path,
+            expected_target,
+        } => protected_metadata(|| check_broken_link(path, expected_target)),
+        Guard::Launcher {
+            path,
+            expected_target,
+            expect_dangling,
+            ..
+        } => protected_metadata(|| {
+            check_launcher(path, expected_target.as_deref(), *expect_dangling)
+        }),
+        _ => Ok(()),
+    }
+}
+
 pub async fn run_confirmed_batch(
     confirmed: PreflightReport,
     current: BTreeMap<FindingId, Finding>,
@@ -1406,6 +1430,19 @@ pub async fn run_confirmed_batch(
             }
         }
         let _ = tx.send(ExecEvent::ActionStarted(i)).await;
+        if stop.is_cancelled() {
+            cancelled.push(a.clone());
+            continue;
+        }
+        if let Err(reason) = recheck_before_action(a, &deps, &token).await {
+            let _ = tx.send(ExecEvent::ActionDone(i, Err(reason.clone()))).await;
+            report.refused.push(Refused {
+                action: a.clone(),
+                reason,
+            });
+            failed_keys.insert(key);
+            continue;
+        }
         if stop.is_cancelled() {
             cancelled.push(a.clone());
             continue;
@@ -1835,17 +1872,6 @@ mod tests {
             (
                 quiet(),
                 action(
-                    &dir,
-                    Guard::UnusedRuntime {
-                        root: dir.clone(),
-                        command: "bun".into(),
-                    },
-                ),
-                "every shell",
-            ),
-            (
-                quiet(),
-                action(
                     &link,
                     Guard::BrokenLink {
                         path: link.clone(),
@@ -1871,6 +1897,482 @@ mod tests {
             .await
             .unwrap()
             .contains("exists again"));
+    }
+
+    #[tokio::test]
+    async fn broken_link_guard_refuses_unmounted_volume_or_network_chain() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().canonicalize().unwrap();
+        let bin = home.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let intermediate = home.join("ext");
+        let link = bin.join("cli");
+        std::os::unix::fs::symlink(home.join("missing-local"), &intermediate).unwrap();
+        std::os::unix::fs::symlink("../ext/tool", &link).unwrap();
+
+        let action = PlannedAction {
+            guard: Some(Guard::BrokenLink {
+                path: link.clone(),
+                expected_target: PathBuf::from("../ext/tool"),
+            }),
+            ..plan(&path_finding("cli", &link), 0)
+        };
+        let deps = deps_with(
+            MockCommandRunner::new(),
+            &home,
+            Arc::new(FakeTrash(Mutex::new(Vec::new()))),
+        );
+
+        // Initially points to a missing local target -> allowed.
+        let (ok_report, _) = preflight_refresh(
+            std::slice::from_ref(&action),
+            &deps,
+            &CancellationToken::new(),
+        )
+        .await;
+        assert!(ok_report.refused.is_empty(), "{:?}", ok_report.refused);
+
+        // Redirect intermediate symlink to an unmounted /Volumes drive while
+        // keeping `link`'s raw target unchanged.
+        std::fs::remove_file(&intermediate).unwrap();
+        std::os::unix::fs::symlink("/Volumes/MacauditUnmountedTestDrive/tools", &intermediate)
+            .unwrap();
+        let (unmounted_report, _) = preflight_refresh(
+            std::slice::from_ref(&action),
+            &deps,
+            &CancellationToken::new(),
+        )
+        .await;
+        assert_eq!(unmounted_report.refused.len(), 1);
+        assert!(
+            unmounted_report.refused[0].reason.contains("not mounted"),
+            "{}",
+            unmounted_report.refused[0].reason
+        );
+
+        // Redirect intermediate symlink to a network/autofs path.
+        std::fs::remove_file(&intermediate).unwrap();
+        std::os::unix::fs::symlink("/net/fileserver/share", &intermediate).unwrap();
+        let (net_report, _) = preflight_refresh(&[action], &deps, &CancellationToken::new()).await;
+        assert_eq!(net_report.refused.len(), 1);
+        let reason = &net_report.refused[0].reason;
+        assert!(
+            reason.contains("network") || reason.contains("automount"),
+            "{reason}"
+        );
+    }
+
+    #[tokio::test]
+    async fn orphan_cleanup_guard_checks_disk_apps_setapp_helpers_processes_and_profiler() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().canonicalize().unwrap();
+        let data_dir = home.join("Library/Caches/com.example.freshapp");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::write(data_dir.join("cache"), "x").unwrap();
+
+        let write_bundle = |bundle_dir: &Path, bundle_id: &str| {
+            let contents = bundle_dir.join("Contents");
+            std::fs::create_dir_all(&contents).unwrap();
+            let xml = format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>CFBundleIdentifier</key><string>{bundle_id}</string>
+</dict></plist>"#
+            );
+            std::fs::write(contents.join("Info.plist"), xml).unwrap();
+        };
+
+        let lsof_args = usage::lsof_args(usage::current_uid());
+        let lsof_refs: Vec<&str> = lsof_args.iter().map(String::as_str).collect();
+        let finder_q = usage::spotlight_query("com.apple.finder");
+        let base_mock = |bundle_id: &str| {
+            let q = usage::spotlight_query(bundle_id);
+            MockCommandRunner::new()
+                .on("lsof", &lsof_refs, "p1\nf0\nn/dev/null\n")
+                .on("mdfind", &[&finder_q], "/System/Library/CoreServices/Finder.app\n")
+                .on("mdfind", &[&q], "")
+                .on("ps", &["-axo", "comm="], "/sbin/launchd\n")
+                .on("launchctl", &["list"], "PID\tStatus\tLabel\n")
+                .on(
+                    "system_profiler",
+                    &["SPApplicationsDataType", "-json"],
+                    r#"{"SPApplicationsDataType":[{"_name":"Safari","path":"/System/Applications/Safari.app"}]}"#,
+                )
+        };
+        let idle_action = |bundle_id: &str| PlannedAction {
+            guard: Some(Guard::IdlePath {
+                path: data_dir.clone(),
+                min_idle_secs: 0,
+                bundle_id: Some(bundle_id.to_string()),
+            }),
+            ..plan(&path_finding(bundle_id, &data_dir), 0)
+        };
+
+        // 1. Newly installed app in ~/Applications not indexed by Spotlight -> refused.
+        let app1 = home.join("Applications/Fresh.app");
+        write_bundle(&app1, "com.example.freshapp");
+        let deps = deps_with(
+            base_mock("com.example.freshapp"),
+            &home,
+            Arc::new(FakeTrash(Mutex::new(Vec::new()))),
+        );
+        let (r1, _) = preflight_refresh(
+            &[idle_action("com.example.freshapp")],
+            &deps,
+            &CancellationToken::new(),
+        )
+        .await;
+        assert_eq!(
+            r1.refused.len(),
+            1,
+            "expected refusal for ~/Applications app"
+        );
+        assert!(
+            r1.refused[0].reason.contains("installed"),
+            "{}",
+            r1.refused[0].reason
+        );
+
+        // 2. App under ~/Applications/Setapp -> refused.
+        let setapp_app = home.join("Applications/Setapp/SetApp.app");
+        write_bundle(&setapp_app, "com.example.setappapp");
+        let deps2 = deps_with(
+            base_mock("com.example.setappapp"),
+            &home,
+            Arc::new(FakeTrash(Mutex::new(Vec::new()))),
+        );
+        let (r2, _) = preflight_refresh(
+            &[idle_action("com.example.setappapp")],
+            &deps2,
+            &CancellationToken::new(),
+        )
+        .await;
+        assert_eq!(r2.refused.len(), 1, "expected refusal for Setapp app");
+
+        // 3. Nested helper .app inside an outer bundle -> refused.
+        let helper_app = home.join("Applications/Outer.app/Contents/Library/LoginItems/Helper.app");
+        write_bundle(&helper_app, "com.example.nestedhelper");
+        let deps3 = deps_with(
+            base_mock("com.example.nestedhelper"),
+            &home,
+            Arc::new(FakeTrash(Mutex::new(Vec::new()))),
+        );
+        let (r3, _) = preflight_refresh(
+            &[idle_action("com.example.nestedhelper")],
+            &deps3,
+            &CancellationToken::new(),
+        )
+        .await;
+        assert_eq!(
+            r3.refused.len(),
+            1,
+            "expected refusal for nested helper app"
+        );
+
+        // 4. Running process outside standard app folders -> refused.
+        let running_app = home.join("Downloads/Running.app");
+        write_bundle(&running_app, "com.example.runningapp");
+        let running_exe = running_app.join("Contents/MacOS/Running");
+        let q4 = usage::spotlight_query("com.example.runningapp");
+        let mock4 = MockCommandRunner::new()
+            .on("lsof", &lsof_refs, "p1\nf0\nn/dev/null\n")
+            .on("mdfind", &[&finder_q], "/System/Library/CoreServices/Finder.app\n")
+            .on("mdfind", &[&q4], "")
+            .on("ps", &["-axo", "comm="], &format!("{}\n", running_exe.display()))
+            .on("launchctl", &["list"], "PID\tStatus\tLabel\n")
+            .on(
+                "system_profiler",
+                &["SPApplicationsDataType", "-json"],
+                r#"{"SPApplicationsDataType":[{"_name":"Safari","path":"/System/Applications/Safari.app"}]}"#,
+            );
+        let deps4 = deps_with(mock4, &home, Arc::new(FakeTrash(Mutex::new(Vec::new()))));
+        let (r4, _) = preflight_refresh(
+            &[idle_action("com.example.runningapp")],
+            &deps4,
+            &CancellationToken::new(),
+        )
+        .await;
+        assert_eq!(r4.refused.len(), 1, "expected refusal for running process");
+
+        // 5. Failed system_profiler at cleanup fails closed -> refused.
+        let q5 = usage::spotlight_query("com.example.trulygone");
+        let mock5 = MockCommandRunner::new()
+            .on("lsof", &lsof_refs, "p1\nf0\nn/dev/null\n")
+            .on(
+                "mdfind",
+                &[&finder_q],
+                "/System/Library/CoreServices/Finder.app\n",
+            )
+            .on("mdfind", &[&q5], "")
+            .on("ps", &["-axo", "comm="], "/sbin/launchd\n")
+            .on("launchctl", &["list"], "PID\tStatus\tLabel\n")
+            .on_fail(
+                "system_profiler",
+                &["SPApplicationsDataType", "-json"],
+                1,
+                "boom",
+            );
+        let deps5 = deps_with(mock5, &home, Arc::new(FakeTrash(Mutex::new(Vec::new()))));
+        let (r5, _) = preflight_refresh(
+            &[idle_action("com.example.trulygone")],
+            &deps5,
+            &CancellationToken::new(),
+        )
+        .await;
+        assert_eq!(
+            r5.refused.len(),
+            1,
+            "expected fail-closed refusal when system_profiler fails"
+        );
+    }
+
+    #[tokio::test]
+    async fn run_confirmed_batch_rechecks_idle_broken_link_launcher_and_runtime_before_acting() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        struct HookTrash {
+            on_first: Box<dyn Fn() + Send + Sync>,
+            calls: Mutex<Vec<PathBuf>>,
+        }
+        impl TrashOps for HookTrash {
+            fn trash(&self, path: &Path) -> anyhow::Result<()> {
+                let mut calls = self.calls.lock().unwrap();
+                calls.push(path.to_path_buf());
+                if calls.len() == 1 {
+                    (self.on_first)();
+                }
+                Ok(())
+            }
+        }
+
+        struct DynamicRunner {
+            activated: Arc<AtomicBool>,
+            lsof_calls: Arc<AtomicUsize>,
+            open_file: PathBuf,
+        }
+        #[async_trait::async_trait]
+        impl CommandRunner for DynamicRunner {
+            async fn run(
+                &self,
+                program: &str,
+                args: &[&str],
+                token: &CancellationToken,
+            ) -> anyhow::Result<crate::runner::CmdOutput> {
+                if program == "lsof" {
+                    self.lsof_calls.fetch_add(1, Ordering::SeqCst);
+                    let body = if self.activated.load(Ordering::SeqCst) {
+                        format!("p1\nf3\nn{}\n", self.open_file.display())
+                    } else {
+                        "p1\nf0\nn/dev/null\n".to_string()
+                    };
+                    return MockCommandRunner::new()
+                        .on(program, args, &body)
+                        .run(program, args, token)
+                        .await;
+                }
+                anyhow::bail!("unexpected command {program} {args:?}")
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().canonicalize().unwrap();
+
+        // Action 0: dangling Launcher that sorts first and triggers mutations
+        // before every subsequent guarded action (Launcher, IdlePath, BrokenLink).
+        let trigger_target = home.join("00-trigger-missing");
+        let trigger_link = home.join("00-trigger-link");
+        std::os::unix::fs::symlink(&trigger_target, &trigger_link).unwrap();
+
+        // Action 1: IdlePath whose file becomes held open by lsof after Action 0.
+        let open_dir = home.join("01-open-dir");
+        std::fs::create_dir(&open_dir).unwrap();
+        let held_file = open_dir.join("file.txt");
+        std::fs::write(&held_file, "x").unwrap();
+
+        // Action 2: IdlePath that gains a .git checkout after Action 0.
+        let git_dir = home.join("02-git-dir");
+        std::fs::create_dir(&git_dir).unwrap();
+        std::fs::write(git_dir.join("data"), "x").unwrap();
+
+        // Action 3: BrokenLink whose missing target reappears after Action 0.
+        let broken_target = home.join("03-restored-target");
+        let broken_link = home.join("03-broken-link");
+        std::os::unix::fs::symlink(&broken_target, &broken_link).unwrap();
+
+        // Action 4: Launcher (expect_dangling) whose target reappears after Action 0.
+        let launcher_target = home.join("04-launcher-target");
+        let launcher_link = home.join("04-launcher-link");
+        std::os::unix::fs::symlink(&launcher_target, &launcher_link).unwrap();
+
+        let f0 = Finding::new(FindingKind::GlobalTool, "00-trigger", "00-trigger")
+            .path(trigger_link.clone())
+            .remedy(
+                Remedy::new(
+                    "Trash",
+                    RemedyCommand::Trash {
+                        path: trigger_link.clone(),
+                    },
+                )
+                .destructive()
+                .guard(Guard::Launcher {
+                    path: trigger_link.clone(),
+                    expected_target: Some(launchers::normalize(&trigger_target)),
+                    expect_dangling: true,
+                    owner_key: "00-trigger".into(),
+                }),
+            );
+        let f1 = Finding::new(FindingKind::CacheDir, "01-open", "01-open")
+            .path(open_dir.clone())
+            .remedy(
+                Remedy::new(
+                    "Trash",
+                    RemedyCommand::Trash {
+                        path: open_dir.clone(),
+                    },
+                )
+                .destructive()
+                .guard(Guard::IdlePath {
+                    path: open_dir.clone(),
+                    min_idle_secs: 0,
+                    bundle_id: None,
+                }),
+            );
+        let f2 = Finding::new(FindingKind::CacheDir, "02-git", "02-git")
+            .path(git_dir.clone())
+            .remedy(
+                Remedy::new(
+                    "Trash",
+                    RemedyCommand::Trash {
+                        path: git_dir.clone(),
+                    },
+                )
+                .destructive()
+                .guard(Guard::IdlePath {
+                    path: git_dir.clone(),
+                    min_idle_secs: 0,
+                    bundle_id: None,
+                }),
+            );
+        let f3 = Finding::new(FindingKind::BrokenLink, "03-broken", "03-broken")
+            .path(broken_link.clone())
+            .remedy(
+                Remedy::new(
+                    "Trash",
+                    RemedyCommand::Trash {
+                        path: broken_link.clone(),
+                    },
+                )
+                .destructive()
+                .guard(Guard::BrokenLink {
+                    path: broken_link.clone(),
+                    expected_target: broken_target.clone(),
+                }),
+            );
+        let f4 = Finding::new(FindingKind::GlobalTool, "04-launcher", "04-launcher")
+            .path(launcher_link.clone())
+            .remedy(
+                Remedy::new(
+                    "Trash",
+                    RemedyCommand::Trash {
+                        path: launcher_link.clone(),
+                    },
+                )
+                .destructive()
+                .guard(Guard::Launcher {
+                    path: launcher_link.clone(),
+                    expected_target: Some(launchers::normalize(&launcher_target)),
+                    expect_dangling: true,
+                    owner_key: "04-launcher".into(),
+                }),
+            );
+
+        let all = [f0, f1, f2, f3, f4];
+        let actions: Vec<PlannedAction> = all.iter().map(|f| plan(f, 0)).collect();
+        let current: BTreeMap<FindingId, Finding> = all.into_iter().map(|f| (f.id, f)).collect();
+        let confirmed = preflight_static(&actions, &current);
+        assert_eq!(confirmed.ok.len(), 5, "{confirmed:?}");
+
+        let activated = Arc::new(AtomicBool::new(false));
+        let lsof_calls = Arc::new(AtomicUsize::new(0));
+        let runner = Arc::new(DynamicRunner {
+            activated: activated.clone(),
+            lsof_calls: lsof_calls.clone(),
+            open_file: held_file.clone(),
+        });
+
+        let act_flag = activated.clone();
+        let git_dir_cb = git_dir.clone();
+        let broken_target_cb = broken_target.clone();
+        let launcher_target_cb = launcher_target.clone();
+        let trash = Arc::new(HookTrash {
+            on_first: Box::new(move || {
+                act_flag.store(true, Ordering::SeqCst);
+                std::fs::create_dir(git_dir_cb.join(".git")).unwrap();
+                std::fs::write(&broken_target_cb, "restored").unwrap();
+                std::fs::write(&launcher_target_cb, "restored").unwrap();
+            }),
+            calls: Mutex::new(Vec::new()),
+        });
+
+        let mut deps = deps_with(
+            MockCommandRunner::new(),
+            &home,
+            Arc::new(FakeTrash(Mutex::new(Vec::new()))),
+        );
+        deps.trash = trash.clone();
+        deps.runner = runner;
+        let (tx, mut rx) = mpsc::channel(64);
+        let report =
+            run_confirmed_batch(confirmed, current, deps, tx, CancellationToken::new()).await;
+        let Some(ExecEvent::PreflightDone(preflight)) = rx.recv().await else {
+            panic!("the batch reports its preflight first");
+        };
+        assert_eq!(
+            preflight.ok.len(),
+            5,
+            "everything was removable when the batch started: {:?}",
+            preflight.refused
+        );
+
+        assert_eq!(
+            report.executed.len(),
+            1,
+            "only trigger action should execute: {report:?}"
+        );
+        assert_eq!(
+            report.refused.len(),
+            4,
+            "all four guarded actions must be refused on fresh pre-action recheck: {:?}",
+            report.refused
+        );
+        assert_eq!(
+            *trash.calls.lock().unwrap(),
+            vec![trigger_link],
+            "none of the four guarded targets may be trashed"
+        );
+        let reasons: Vec<&str> = report.refused.iter().map(|r| r.reason.as_str()).collect();
+        assert!(
+            reasons.iter().any(|r| r.contains("running process")),
+            "{reasons:?}"
+        );
+        assert!(
+            reasons.iter().any(|r| r.contains("Git checkout")),
+            "{reasons:?}"
+        );
+        assert!(
+            reasons
+                .iter()
+                .filter(|r| r.contains("exists again"))
+                .count()
+                >= 2,
+            "{reasons:?}"
+        );
+        assert!(
+            lsof_calls.load(Ordering::SeqCst) >= 3,
+            "expected fresh lsof before each IdlePath action (1 preflight + 2 actions), got {}",
+            lsof_calls.load(Ordering::SeqCst)
+        );
     }
 
     #[tokio::test]
@@ -2706,5 +3208,50 @@ mod tests {
             msg.contains("not found on PATH") && msg.contains("os error 2"),
             "expected full error chain in failure message, got: {msg}"
         );
+    }
+
+    #[tokio::test]
+    async fn a_file_opened_during_the_last_checks_stops_the_removal() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        /// Reports the file as open from the second `lsof` on.
+        struct OpensLate(AtomicUsize, PathBuf);
+        #[async_trait::async_trait]
+        impl CommandRunner for OpensLate {
+            async fn run(
+                &self,
+                program: &str,
+                args: &[&str],
+                token: &CancellationToken,
+            ) -> anyhow::Result<crate::runner::CmdOutput> {
+                let open = match self.0.fetch_add(1, Ordering::SeqCst) {
+                    0 => Path::new("/dev/null"),
+                    _ => self.1.as_path(),
+                };
+                MockCommandRunner::new()
+                    .on("lsof", args, &format!("p1\nf3\nn{}\n", open.display()))
+                    .run(program, args, token)
+                    .await
+            }
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().canonicalize().unwrap().join("idle");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("file"), "x").unwrap();
+        let action = PlannedAction {
+            guard: Some(Guard::IdlePath {
+                path: dir.clone(),
+                min_idle_secs: 0,
+                bundle_id: None,
+            }),
+            ..plan(&path_finding("idle", &dir), 0)
+        };
+        let mut deps = deps_with(
+            MockCommandRunner::new(),
+            tmp.path(),
+            Arc::new(FakeTrash(Mutex::new(Vec::new()))),
+        );
+        deps.runner = Arc::new(OpensLate(AtomicUsize::new(0), dir.join("file")));
+        let refused = recheck_before_action(&action, &deps, &CancellationToken::new()).await;
+        assert!(refused.unwrap_err().contains("running process"));
     }
 }

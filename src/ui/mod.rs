@@ -32,7 +32,7 @@ mod view;
 #[cfg(test)]
 mod render_tests;
 #[cfg(test)]
-mod testutil;
+pub(crate) mod testutil;
 
 use std::sync::Arc;
 use std::time::Duration;

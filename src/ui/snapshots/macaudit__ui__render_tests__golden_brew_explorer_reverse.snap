@@ -1,6 +1,5 @@
 ---
 source: src/ui/render_tests.rs
-assertion_line: 270
 expression: "render(&mut app, 160, 44)"
 ---
 " 1  Health        8      │┌ Brew · 18 · needed by (d: needs) ──────────────────────────────────────────────────┐│ Detail                                        "
@@ -12,7 +11,7 @@ expression: "render(&mut app, 160, 44)"
 " 7  App space     9      ││       jq                              1.7.1          requested · leaf              ││  /opt/homebrew/Cellar/python@3.14             "
 " 8  Daemons       7      ││       pgcli                           4.3.0          requested · leaf              ││Severity            info                       "
 " 9  Shell         9      ││       pre-commit                      4.3.0          requested · leaf              ││Source                                         "
-" 0  Runtimes      7  1.2G││     ▸ python@3.14                     3.14.7         requested                    3││  brew info --json=v2 --installed (install     "
+" 0  Runtimes      7      ││     ▸ python@3.14                     3.14.7         requested                    3││  brew info --json=v2 --installed (install     "
 "    Docker        6  4.3G││       ripgrep                         14.1.0         requested · leaf              ││receipt runtime_dependencies); brew autoremove "
 "    Ports         6      ││       wget                            1.21.4         outdated → 1.24.5             ││--dry-run                                      "
 "    Git           7      ││       yt-dlp                          2026.09.01     requested · leaf              ││                                               "

@@ -421,6 +421,9 @@ impl AppState {
     }
 
     pub(crate) fn section_reclaimable(&self, id: ScannerId) -> u64 {
+        if id == ScannerId::Runtimes {
+            return 0;
+        }
         self.findings
             .get(&id)
             .map(|m| {
@@ -457,7 +460,7 @@ impl AppState {
         let mut bytes = 0;
         for map in self.findings.values() {
             for f in map.values() {
-                if self.marked.contains(&f.id) {
+                if f.kind != FindingKind::RuntimeVersion && self.marked.contains(&f.id) {
                     count += 1;
                     bytes += f.size_bytes.unwrap_or(0);
                 }

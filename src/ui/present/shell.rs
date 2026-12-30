@@ -21,6 +21,9 @@ fn status(f: &Finding, _: &CellCtx) -> CellText {
         if meta_str(f, "unmounted_volume").is_some() {
             return dim("unmounted");
         }
+        if meta_str(f, "network_or_autofs").is_some() {
+            return dim("network");
+        }
         if meta_bool(f, "writable") == Some(false) {
             return colored("broken (ro)", theme::severity_color(f.severity));
         }
@@ -80,7 +83,7 @@ fn key_status(f: &Finding) -> SortKey {
     SortKey::Int(if meta_bool(f, "probe_failed") == Some(true) {
         0
     } else if f.kind == FindingKind::BrokenLink {
-        if meta_str(f, "unmounted_volume").is_some() {
+        if meta_str(f, "unmounted_volume").is_some() || meta_str(f, "network_or_autofs").is_some() {
             5
         } else {
             1
@@ -112,6 +115,9 @@ fn detail(f: &Finding, m: &mut MetaView<'_>, _ctx: &DetailCtx) -> Vec<Field> {
         out.extend(kv_str(m, "directory", "Directory"));
         if let Some(vol) = m.str("unmounted_volume") {
             out.push(kv("Volume", format!("{vol} (not mounted)")));
+        }
+        if let Some(net) = m.str("network_or_autofs") {
+            out.push(kv("Mount", format!("{net} (network or automounted)")));
         }
         if let Some(w) = m.bool("writable") {
             out.push(if w {

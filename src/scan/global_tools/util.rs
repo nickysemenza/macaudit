@@ -4,14 +4,65 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
+const MAX_CONFIG_BYTES: u64 = 8 * 1024 * 1024;
+
+/// Read a small configuration file without ever blocking on it: a FIFO or
+/// device in its place is an error, not a wait.
+pub fn read_regular(path: &Path) -> std::io::Result<Vec<u8>> {
+    use std::io::{Error, ErrorKind, Read};
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(Error::new(ErrorKind::InvalidInput, "not a regular file"));
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_CONFIG_BYTES + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_CONFIG_BYTES {
+        return Err(Error::new(ErrorKind::InvalidData, "file is too large"));
+    }
+    Ok(bytes)
+}
+
+pub fn read_regular_text(path: &Path) -> std::io::Result<String> {
+    String::from_utf8(read_regular(path)?)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+}
+
+/// `canonicalize`, without the data volume's second name for the same files:
+/// `/System/Volumes/Data/Users/x` is `/Users/x`.
+pub fn real_path(path: &Path) -> std::io::Result<PathBuf> {
+    let real = std::fs::canonicalize(path)?;
+    Ok(without_data_volume(&real))
+}
+
+/// Drop a leading `/System/Volumes/Data`, in any case, for a path that may
+/// not exist.
+pub fn without_data_volume(path: &Path) -> PathBuf {
+    let mut rest = path.components();
+    for want in ["/", "System", "Volumes", "Data"] {
+        match rest.next() {
+            Some(c) if c.as_os_str().eq_ignore_ascii_case(want) => {}
+            _ => return path.to_path_buf(),
+        }
+    }
+    if rest.clone().next().is_none() {
+        return path.to_path_buf();
+    }
+    Path::new("/").join(rest.as_path())
+}
+
 pub fn read_json(path: &Path) -> Option<Value> {
-    let text = std::fs::read_to_string(path).ok()?;
+    let text = read_regular_text(path).ok()?;
     serde_json::from_str(&text).ok()
 }
 
 /// Parse a TOML *document* (`toml::Value::from_str` parses a bare value).
 pub fn read_toml(path: &Path) -> Option<toml::Table> {
-    let text = std::fs::read_to_string(path).ok()?;
+    let text = read_regular_text(path).ok()?;
     toml::from_str::<toml::Table>(&text).ok()
 }
 

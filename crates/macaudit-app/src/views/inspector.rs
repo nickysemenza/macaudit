@@ -3,7 +3,7 @@ use macaudit::model::{Finding, FindingKind};
 
 use crate::app::MacAuditApp;
 use crate::fmt;
-use crate::store::{AuditScope, ExploreSelection, NavItem, ViewMode};
+use crate::store::{AuditScope, ExploreSelection, NavItem};
 use crate::theme::Theme;
 use crate::views::{badge, kv_row, severity_badge};
 
@@ -32,9 +32,14 @@ pub fn render_inspector(
                 render_summary_inspector(app, theme, cx)
             }
         }
-        NavItem::Projects | NavItem::AppStorage
-            if store.nav == NavItem::Projects || store.lens_view != ViewMode::Leftovers =>
-        {
+        NavItem::Projects => {
+            if let Some(entry) = &store.selected_entry {
+                render_entry_inspector(app, entry, theme, cx)
+            } else {
+                render_summary_inspector(app, theme, cx)
+            }
+        }
+        NavItem::AppStorage if !store.app_storage_leftovers => {
             if let Some(entry) = &store.selected_entry {
                 render_entry_inspector(app, entry, theme, cx)
             } else {

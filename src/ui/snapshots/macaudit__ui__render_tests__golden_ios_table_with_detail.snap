@@ -1,6 +1,5 @@
 ---
 source: src/ui/render_tests.rs
-assertion_line: 148
 expression: "render(&mut app, 160, 44)"
 ---
 " 1  Health        8      │┌ iOS Devices · 11 ──────────────────────────────────────────────────────────────────┐│ Detail                                        "
@@ -12,7 +11,7 @@ expression: "render(&mut app, 160, 44)"
 " 7  App space     9      ││   Instagram                                user     562.67 MiB  1.29 GiB   1.84 GiB││Coverage                                       "
 " 8  Daemons       7      ││   Polycam                                  user     486.37 MiB  1.24 GiB   1.71 GiB││  Data size includes content iOS may count as  "
 " 9  Shell         9      ││   Notes                                    system    19.07 MiB  1.53 GiB   1.55 GiB││purgeable                                      "
-" 0  Runtimes      7  1.2G││   Chrome                                   user     371.93 MiB 858.31 M…   1.20 GiB││                                               "
+" 0  Runtimes      7      ││   Chrome                                   user     371.93 MiB 858.31 M…   1.20 GiB││                                               "
 "    Docker        6  4.3G││   Google Maps                              user     438.69 MiB 743.87 M…   1.15 GiB││Details                                        "
 "    Ports         6      ││   Safari                                   system     1.91 MiB 658.04 M… 659.94 MiB││Bundle ID  com.spotify.client                  "
 "    Git           7      ││   T-Life                                   user     619.89 MiB       0 B 619.89 MiB││Version    9.0.86                              "

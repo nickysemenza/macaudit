@@ -4,14 +4,18 @@
 use std::collections::BTreeMap;
 
 use crate::cleanup::{self, ExecEvent};
-use crate::model::{FindingId, Remedy};
+use crate::model::{FindingId, FindingKind, Remedy};
 use crate::remedy::RemedyEngine;
 use crate::ui::app::{AppState, CleanupPhase, CleanupRequest, CleanupRun, ConfirmModel, Mode};
 use crate::ui::keys::Action;
 
 impl AppState {
     pub(super) fn toggle_mark_selected(&mut self) {
-        if let Some(id) = self.selected_finding().map(|f| f.id) {
+        if let Some(f) = self.selected_finding() {
+            if f.kind == FindingKind::RuntimeVersion {
+                return;
+            }
+            let id = f.id;
             if !self.marked.insert(id) {
                 self.marked.remove(&id);
             }
@@ -24,7 +28,7 @@ impl AppState {
         let Some(f) = self.selected_finding() else {
             return;
         };
-        if f.remedies.is_empty() {
+        if f.kind == FindingKind::RuntimeVersion || f.remedies.is_empty() {
             return;
         }
         let id = f.id;

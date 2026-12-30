@@ -83,8 +83,6 @@ pub enum LensSortCol {
 pub enum ViewMode {
     Table,
     Treemap,
-    /// App Storage only: data whose app is gone.
-    Leftovers,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -387,6 +385,8 @@ pub struct AuditStore {
 
     // Lens state
     pub lens_view: ViewMode,
+    /// App Storage only: show orphaned app data instead of the owner lens.
+    pub app_storage_leftovers: bool,
     pub lens_sort: LensSortCol,
     pub lens_sort_asc: bool,
     pub selected_owner: HashMap<Axis, String>,
@@ -522,6 +522,7 @@ impl AuditStore {
             live_files: Vec::new(),
             live_files_rx: None,
             lens_view: ViewMode::Table,
+            app_storage_leftovers: false,
             lens_sort: LensSortCol::Exclusive,
             lens_sort_asc: false,
             selected_owner: HashMap::new(),
@@ -1320,16 +1321,29 @@ impl AuditStore {
         }
         cache.by_section.clear();
         for (sec, map) in &self.findings {
+            if *sec == ScannerId::Runtimes {
+                cache.by_section.insert(*sec, 0);
+                continue;
+            }
             let bytes: u64 = map
                 .values()
-                .filter(|f| f.severity == Severity::Reclaimable && !is_brew_summary_row(f))
+                .filter(|f| {
+                    f.severity == Severity::Reclaimable
+                        && f.kind != FindingKind::RuntimeVersion
+                        && !is_brew_summary_row(f)
+                })
                 .filter_map(|f| f.size_bytes)
                 .sum();
             cache.by_section.insert(*sec, bytes);
         }
         cache.total = ScannerId::ALL
             .iter()
-            .filter(|s| !matches!(s, ScannerId::Projects | ScannerId::AppStorage))
+            .filter(|s| {
+                !matches!(
+                    s,
+                    ScannerId::Projects | ScannerId::AppStorage | ScannerId::Runtimes
+                )
+            })
             .map(|s| cache.by_section.get(s).copied().unwrap_or(0))
             .sum();
         cache.version = self.findings_version;
@@ -1475,11 +1489,17 @@ impl AuditStore {
     pub fn reclaimable_breakdown(&self) -> Vec<(String, u64)> {
         let mut buckets: BTreeMap<&'static str, u64> = BTreeMap::new();
         for (sec, map) in &self.findings {
-            if matches!(sec, ScannerId::Projects | ScannerId::AppStorage) {
+            if matches!(
+                sec,
+                ScannerId::Projects | ScannerId::AppStorage | ScannerId::Runtimes
+            ) {
                 continue;
             }
             for f in map.values() {
-                if f.severity != Severity::Reclaimable || is_brew_summary_row(f) {
+                if f.severity != Severity::Reclaimable
+                    || f.kind == FindingKind::RuntimeVersion
+                    || is_brew_summary_row(f)
+                {
                     continue;
                 }
                 let Some(sz) = f.size_bytes.filter(|&b| b > 0) else {
@@ -1500,7 +1520,6 @@ impl AuditStore {
                     FindingKind::Simulator => "Simulators",
                     FindingKind::LocalSnapshot => "Time Machine snapshots",
                     FindingKind::GlobalTool => "Orphaned tools",
-                    FindingKind::RuntimeVersion => "Toolchains",
                     _ => "Other",
                 };
                 *buckets.entry(label).or_default() += sz;
@@ -2337,7 +2356,11 @@ impl AuditStore {
 
     pub fn toggle_mark(&mut self, id: FindingId) {
         if !self.marked.remove(&id) {
-            if self.marked.len() < 256 && self.finding(id).is_some() {
+            if self.marked.len() < 256
+                && self
+                    .finding(id)
+                    .is_some_and(|f| f.kind != FindingKind::RuntimeVersion)
+            {
                 self.marked.insert(id);
             }
         } else {
@@ -2346,7 +2369,10 @@ impl AuditStore {
     }
 
     pub fn choose_remedy(&mut self, id: FindingId, idx: usize) {
-        if self.finding(id).is_some() {
+        if self
+            .finding(id)
+            .is_some_and(|f| f.kind != FindingKind::RuntimeVersion && !f.remedies.is_empty())
+        {
             self.remedy_choice.insert(id, idx);
             self.marked.insert(id);
         }
@@ -2358,7 +2384,9 @@ impl AuditStore {
                 break;
             }
             if let Some(f) = self.finding(id) {
-                if f.remedies.iter().any(|r| !r.alternative) {
+                if f.kind != FindingKind::RuntimeVersion
+                    && f.remedies.iter().any(|r| !r.alternative)
+                {
                     self.marked.insert(id);
                 }
             }
@@ -2369,12 +2397,13 @@ impl AuditStore {
         self.marked
             .iter()
             .filter_map(|id| self.finding(*id))
+            .filter(|f| f.kind != FindingKind::RuntimeVersion)
             .filter_map(|f| {
                 let choice = self.remedy_choice.get(&f.id).copied();
                 let rems = execution_remedies(f, choice);
-                let bytes: u64 = rems.iter().filter_map(|r| r.reclaims_bytes).sum();
-                if bytes > 0 {
-                    Some(bytes)
+                let has_explicit_reclaims = rems.iter().any(|r| r.reclaims_bytes.is_some());
+                if has_explicit_reclaims {
+                    Some(rems.iter().filter_map(|r| r.reclaims_bytes).sum())
                 } else {
                     f.size_bytes
                 }
@@ -2760,6 +2789,31 @@ mod tests {
             .collect();
         assert_eq!(shown, vec![orphan.id]);
         assert_eq!(store.leftover_count(), 1);
+    }
+
+    #[test]
+    fn projects_lens_keeps_table_or_treemap_when_app_storage_shows_leftovers() {
+        let mut store = AuditStore::new(AppOptions {
+            home_override: None,
+            initial_root: None,
+            config_path: None,
+            fake: true,
+            offline: true,
+            rm_mode: false,
+        })
+        .expect("init store");
+        store.select_nav(NavItem::AppStorage);
+        store.app_storage_leftovers = true;
+        store.select_nav(NavItem::Projects);
+        assert!(
+            store.lens_view == ViewMode::Table || store.lens_view == ViewMode::Treemap,
+            "Projects must keep Table or Treemap selected, got {:?}",
+            store.lens_view
+        );
+        store.lens_view = ViewMode::Treemap;
+        store.select_nav(NavItem::AppStorage);
+        assert!(store.app_storage_leftovers);
+        assert_eq!(store.lens_view, ViewMode::Treemap);
     }
 
     #[test]
@@ -3250,5 +3304,53 @@ mod tests {
         // When scan is cancelled without a tree, pending clears.
         store.cancel_scan();
         assert!(!store.explore_search_pending);
+    }
+
+    #[test]
+    fn runtimes_are_excluded_from_reclaimable_totals_and_bulk_selection() {
+        let mut store = fake_store_completed();
+        store.findings.clear();
+        store.marked.clear();
+
+        let unused = Finding::new(
+            FindingKind::RuntimeVersion,
+            "/tmp/fnm/v20.11.0",
+            "fnm node v20.11.0",
+        )
+        .size(16384)
+        .severity(Severity::Info)
+        .meta(serde_json::json!({
+            "manager": "fnm",
+            "runtime": "node",
+            "version": "v20.11.0",
+        }));
+
+        let synthetic_reclaimable = Finding::new(
+            FindingKind::RuntimeVersion,
+            "/tmp/nvm/v18.0.0",
+            "nvm node v18.0.0",
+        )
+        .size(8192)
+        .severity(Severity::Reclaimable)
+        .meta(serde_json::json!({
+            "manager": "nvm",
+            "runtime": "node",
+            "version": "v18.0.0",
+        }));
+
+        let mut map = BTreeMap::new();
+        map.insert(unused.id, unused.clone());
+        map.insert(synthetic_reclaimable.id, synthetic_reclaimable.clone());
+        store.findings.insert(ScannerId::Runtimes, map);
+        store.findings_version = store.findings_version.wrapping_add(1);
+
+        assert_eq!(store.section_reclaimable_bytes(ScannerId::Runtimes), 0);
+        assert_eq!(store.total_reclaimable_bytes(), 0);
+        assert!(store.reclaimable_breakdown().is_empty());
+
+        store.toggle_mark(unused.id);
+        store.toggle_mark(synthetic_reclaimable.id);
+        assert!(store.marked.is_empty());
+        assert_eq!(store.marked_reclaimable_bytes(), 0);
     }
 }

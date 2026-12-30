@@ -1,6 +1,5 @@
 ---
 source: src/ui/render_tests.rs
-assertion_line: 195
 expression: "render(&mut app, 160, 44)"
 ---
 " 1  Health        8      │┌ App Storage · 9 ───────────────────────────────────────────────────────────────────┐│ Detail                                        "
@@ -12,7 +11,7 @@ expression: "render(&mut app, 160, 44)"
 "▸7  App space     9      ││   pnpm           Tool          200 MiB        0 B    200 MiB ~/Library/pnpm        ││                                               "
 " 8  Daemons       7      ││   node           Formula       150 MiB        0 B    150 MiB /opt/homeb…Cellar/node││Details                                        "
 " 9  Shell         9      ││   Baseline                                                                         ││Exclusive                                      "
-" 0  Runtimes      7  1.2G││   Coverage                                                                         ││  16.49 GiB — only this owner touches it       "
+" 0  Runtimes      7      ││   Coverage                                                                         ││  16.49 GiB — only this owner touches it       "
 "    Docker        6  4.3G││   Unattributed                                                                     ││Shared                                         "
 "    Ports         6      ││                                                                                    ││  0 B — this owner's slice of paths more than  "
 "    Git           7      ││                                                                                    ││one owner touches                              "

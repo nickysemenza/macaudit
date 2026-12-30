@@ -5,7 +5,7 @@ use macaudit::registry::{self, ViewKind};
 
 use crate::app::MacAuditApp;
 use crate::fmt;
-use crate::store::{BrewDepRow, BrewViewMode, SectionListRow, SectionStatus, SortCol, ViewMode};
+use crate::store::{BrewDepRow, BrewViewMode, SectionListRow, SectionStatus, SortCol};
 use crate::theme::Theme;
 use crate::views::{badge, card, empty_state, kv_row, metric_bar, severity_badge};
 
@@ -103,7 +103,7 @@ pub fn render_section(
                             false,
                             theme,
                             cx.listener(|this, _, _, cx| {
-                                this.store.lens_view = ViewMode::Table;
+                                this.store.app_storage_leftovers = false;
                                 cx.notify();
                             }),
                         ))
@@ -404,7 +404,7 @@ fn finding_row(
     let id = f.id;
     let selected = store.selected_finding == Some(id);
     let marked = store.marked.contains(&id);
-    let has_remedy = !f.remedies.is_empty();
+    let has_remedy = f.kind != FindingKind::RuntimeVersion && !f.remedies.is_empty();
     let theme = *theme;
 
     div()

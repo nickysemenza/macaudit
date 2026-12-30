@@ -1,6 +1,5 @@
 ---
 source: src/ui/render_tests.rs
-assertion_line: 280
 expression: "render(&mut app, 160, 44)"
 ---
 " 1  Health        8      │┌ Global Tools · 10 ─────────────────────────────────────────────────────────────────┐│ Detail                                        "
@@ -12,7 +11,7 @@ expression: "render(&mut app, 160, 44)"
 " 7  App space     9      ││▾  npm (/opt/homebrew/lib/nod…                                                      ││                                               "
 " 8  Daemons       7      ││     pnpm                      unknown      npm      broken                         ││                                               "
 " 9  Shell         9      ││     @openai/codex             0.118.0      npm      shadowed                 48 MiB││                                               "
-" 0  Runtimes      7  1.2G││▾  pnpm (~/Library/pnpm/globa…                                                      ││                                               "
+" 0  Runtimes      7      ││▾  pnpm (~/Library/pnpm/globa…                                                      ││                                               "
 "    Docker        6  4.3G││     clawhub                   0.7.0        pnpm     review                   21 MiB││                                               "
 "    Ports         6      ││▾  cargo (~/.cargo)  (1)                                                            ││                                               "
 "    Git           7      ││     wasm-pack                 0.14.0       cargo    duplicate                12 MiB││                                               "

@@ -1,84 +1,196 @@
-//! RuntimesScanner — detects installed language runtimes across version
-//! managers (nvm, fnm, volta, mise, asdf, pyenv, uv, rustup), standalone Bun,
-//! and Homebrew Cellar/opt.
+//! RuntimesScanner — review-only inventory of installed language runtimes
+//! across version managers (nvm, fnm, Volta, mise, asdf, pyenv, uv, rustup),
+//! standalone Bun, and Homebrew.
 //!
-//! Only real directories are listed (symlink aliases are recorded in
-//! `meta.aliases`). Every copy records which probed shells pick it
-//! (`meta.picked_by`), cross-manager duplicates emit an Attention finding
-//! detailing each copy and which shells pick it, and removal remedies are
-//! gated behind `Guard::UnusedRuntime` plus complete shell probes, open-file
-//! checks, project-pin checks, and complete sizing.
+//! macaudit never removes language runtimes. Each row lists a discovered copy,
+//! its on-disk size, which shells pick it, matching project pins or manager
+//! defaults, and cross-manager duplicates. When nothing is found using a copy,
+//! the row says which checks found no use, never that it is safe to remove.
 
 mod discover;
 mod pins;
-mod policy;
-mod references;
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
 
 use async_trait::async_trait;
 use serde_json::{json, Value};
 
-use crate::attribution::bus::ScanBus;
+use crate::config::{Paths, ToolsConfig};
 use crate::model::{Finding, FindingKind, ScannerId, Severity};
-use crate::scan::shell_probe;
-use crate::scan::usage;
-use crate::scan::walk::DirTree;
+use crate::scan::global_tools::launchers;
+use crate::scan::shell_probe::{self, ShellProbes};
 use crate::scan::{ScanCtx, Scanner};
 
-use discover::{discover_all, measure_copy, RuntimeCopy};
-use pins::discover_project_pins;
-use policy::{check_bun_global_packages, evaluate_removal, evaluate_shell_picks};
-use references::{venv_candidates, References};
+use discover::{discover_all, measure_copy, ManagerEnv, RuntimeCopy};
+use pins::{discover_project_pins, MatchedPin};
 
 #[derive(Default)]
 pub struct RuntimesScanner {
-    bus: Option<Arc<ScanBus>>,
+    env_override: Option<ManagerEnv>,
 }
 
 impl RuntimesScanner {
-    pub fn with_bus(bus: Arc<ScanBus>) -> Self {
-        Self { bus: Some(bus) }
-    }
-
-    async fn fs_trees(&self, ctx: &ScanCtx) -> Vec<Arc<DirTree>> {
-        let Some(bus) = &self.bus else {
-            return Vec::new();
-        };
-        let snapshots = bus.wait_for(&[ScannerId::Fs], ctx.gen, &ctx.token).await;
-        snapshots
-            .get(&ScannerId::Fs)
-            .map(|snap| snap.dir_trees.clone())
-            .unwrap_or_default()
+    #[cfg(test)]
+    pub(crate) fn with_env(mut self, env: ManagerEnv) -> Self {
+        self.env_override = Some(env);
+        self
     }
 }
 
-/// Why `root` may not be removed after all, checked right before cleanup with
-/// fresh shell probes. `Ok` when nothing depends on it. Blocking.
-pub(crate) fn still_unused(
-    root: &std::path::Path,
+#[derive(Clone, Debug, Default)]
+struct ShellPickInfo {
+    /// Shells whose `PATH` runs this copy.
+    picked_by: Vec<String>,
+    /// Shells that reach the copy's manager through a shim. The project or the
+    /// manager's default decides the version, so this copy may not be the one.
+    shim_shells: Vec<String>,
+}
+
+fn path_under(path: &Path, root: &Path) -> bool {
+    if path.starts_with(root) {
+        return true;
+    }
+    if let (Ok(real_p), Ok(real_r)) = (std::fs::canonicalize(path), std::fs::canonicalize(root)) {
+        return real_p.starts_with(&real_r);
+    }
+    false
+}
+
+fn link_hops(hit: &Path) -> Vec<PathBuf> {
+    let mut hops = Vec::new();
+    let mut cur = hit.to_path_buf();
+    for _ in 0..40 {
+        hops.push(cur.clone());
+        let Ok(meta) = std::fs::symlink_metadata(&cur) else {
+            break;
+        };
+        if !meta.file_type().is_symlink() {
+            break;
+        }
+        let Some(next) = launchers::read_link_abs(&cur) else {
+            break;
+        };
+        if hops.iter().any(|h| h == &next) {
+            break;
+        }
+        cur = next;
+    }
+    if let Ok(real) = std::fs::canonicalize(hit) {
+        if !hops.iter().any(|h| h == &real) {
+            hops.push(real);
+        }
+    }
+    hops
+}
+
+fn shim_manager_for_hit(
+    hit: &Path,
     command: &str,
-    probes: &shell_probe::ShellProbes,
-    paths: &crate::config::Paths,
-    config: &crate::config::ToolsConfig,
-) -> Result<(), String> {
-    if !probes.complete() {
-        return Err("could not check every shell's PATH".into());
+    paths: &Paths,
+    config: &ToolsConfig,
+    env: &ManagerEnv,
+) -> Option<&'static str> {
+    let mise_shims_env = env.mise_shims_dir(paths);
+    let mise_shims_local = paths.expand("~/.local/share/mise/shims");
+    let mise_shims_legacy = paths.expand("~/.mise/shims");
+    let asdf_shims = paths.expand("~/.asdf/shims");
+    let volta_bin = paths.expand("~/.volta/bin");
+    let pyenv_shims = paths.expand("~/.pyenv/shims");
+    let cargo_bin = paths.expand(&config.cargo_home).join("bin");
+
+    let hops = link_hops(hit);
+    for hop in &hops {
+        if path_under(hop, &mise_shims_env)
+            || path_under(hop, &mise_shims_local)
+            || path_under(hop, &mise_shims_legacy)
+        {
+            return Some("mise");
+        }
+        if path_under(hop, &asdf_shims) {
+            return Some("asdf");
+        }
+        if path_under(hop, &volta_bin) {
+            return Some("volta");
+        }
+        if path_under(hop, &pyenv_shims) {
+            return Some("pyenv");
+        }
+        if command == "rustc"
+            && (path_under(hop, &cargo_bin)
+                || hop
+                    .components()
+                    .any(|c| c.as_os_str() == std::ffi::OsStr::new("rustup")))
+        {
+            return Some("rustup");
+        }
     }
-    if let Some(shell) = probes.picking(command, root).first() {
-        return Err(format!("{} now runs this copy", shell.label()));
-    }
-    match References::collect(probes, paths, config, &[]).holding(root, &[], probes, paths, config)
+
+    if let Some(name) = hops
+        .last()
+        .and_then(|p| p.file_name())
+        .and_then(|n| n.to_str())
     {
-        Some(why) => Err(why),
-        None => Ok(()),
+        match name {
+            "mise" | "mise-shim" => return Some("mise"),
+            "volta-shim" => return Some("volta"),
+            "rustup" if command == "rustc" => return Some("rustup"),
+            _ => {}
+        }
+    }
+    None
+}
+
+fn evaluate_shell_picks(
+    copy: &RuntimeCopy,
+    probes: &ShellProbes,
+    paths: &Paths,
+    config: &ToolsConfig,
+    env: &ManagerEnv,
+) -> ShellPickInfo {
+    let mut picked: BTreeSet<String> = BTreeSet::new();
+    let mut shim: BTreeSet<String> = BTreeSet::new();
+
+    for probe in probes.picking(&copy.command, &copy.root) {
+        picked.insert(probe.label());
+    }
+
+    for probe in &probes.probes {
+        let hit = probe.resolve(&copy.command).or_else(|| {
+            (copy.command == "python3")
+                .then(|| probe.resolve("python"))
+                .flatten()
+        });
+        let Some(hit) = hit else {
+            continue;
+        };
+        if shim_manager_for_hit(&hit, &copy.command, paths, config, env)
+            != Some(copy.manager.as_str())
+        {
+            continue;
+        }
+        if copy.manager == "rustup" {
+            let active_or_default = copy
+                .rustup
+                .as_ref()
+                .is_some_and(|r| r.is_default == Some(true) || r.is_active == Some(true));
+            if active_or_default {
+                picked.insert(probe.label());
+            }
+        } else if !picked.contains(&probe.label()) {
+            shim.insert(probe.label());
+        }
+    }
+
+    ShellPickInfo {
+        picked_by: picked.into_iter().collect(),
+        shim_shells: shim.into_iter().collect(),
     }
 }
 
 struct EvaluatedCopy {
     copy: RuntimeCopy,
-    picked_by: Vec<String>,
+    pick: ShellPickInfo,
 }
 
 #[async_trait]
@@ -88,77 +200,44 @@ impl Scanner for RuntimesScanner {
     }
 
     async fn scan(&self, ctx: ScanCtx) -> anyhow::Result<()> {
-        let copies = discover_all(&ctx).await;
+        let scan_started = std::time::Instant::now();
+        let env = self
+            .env_override
+            .clone()
+            .unwrap_or_else(|| ManagerEnv::for_runner(ctx.runner.is_real()));
+        let copies = discover_all(&ctx, &env).await;
         if copies.is_empty() || ctx.cancelled() {
             return Ok(());
         }
 
-        let (fs_trees, probes, in_use_res) = tokio::join!(
-            self.fs_trees(&ctx),
+        let (probes, project_pins) = tokio::join!(
             shell_probe::shared(&ctx.runner, &ctx.paths, &ctx.token),
-            usage::capture_in_use(ctx.runner.as_ref(), &ctx.token),
+            discover_project_pins(&ctx, &env),
         );
         if ctx.cancelled() {
             return Ok(());
         }
 
-        let in_use = in_use_res.map_err(|e| format!("{e:#}"));
-        let project_pins = discover_project_pins(&ctx, &fs_trees).await;
-        if ctx.cancelled() {
-            return Ok(());
-        }
-
-        let bun_home = ctx.paths.expand(&ctx.config.tools.bun_home);
-        let bun_globals = check_bun_global_packages(&bun_home);
         let probes_complete = probes.complete();
-
-        let (references, venvs_known) = {
-            let (probes, paths, config) = (probes.clone(), ctx.paths.clone(), ctx.config.clone());
-            let trees = fs_trees.clone();
-            tokio::task::spawn_blocking(move || {
-                let venvs = venv_candidates(&trees, &paths.home);
-                let known = venvs.is_some();
-                let dirs = venvs.unwrap_or_default();
-                (
-                    References::collect(&probes, &paths, &config.tools, &dirs),
-                    known,
-                )
-            })
-            .await?
-        };
-
         let mut by_runtime: BTreeMap<String, Vec<EvaluatedCopy>> = BTreeMap::new();
 
         for copy in copies {
             if ctx.cancelled() {
                 break;
             }
-            let measurement = measure_copy(&ctx, &copy.root, &fs_trees).await;
-            let pick = evaluate_shell_picks(&copy, &probes, &ctx.paths, &ctx.config.tools);
-            let matched_pins = project_pins.matching(&copy.runtime, &copy.version, &copy.aliases);
-            let held = references
-                .holding(
-                    &copy.root,
-                    &copy.aliases,
-                    &probes,
-                    &ctx.paths,
-                    &ctx.config.tools,
-                )
-                .or_else(|| {
-                    (copy.runtime == "python" && !venvs_known).then(|| {
-                        "this scan did not cover Home, where virtual environments may use it"
-                            .to_string()
-                    })
-                });
-            let decision = evaluate_removal(
+            let size_bytes = measure_copy(&ctx, &copy.root).await;
+            let pick = evaluate_shell_picks(&copy, &probes, &ctx.paths, &ctx.config.tools, &env);
+            let matched_pins =
+                project_pins.matching(&copy.manager, &copy.runtime, &copy.version, &copy.aliases);
+            let pins_incomplete = project_pins.incompleteness_for(&copy.runtime);
+
+            let (used_by, unchecked) = summarize_usage(
                 &copy,
-                held,
                 &pick,
-                probes_complete,
                 &matched_pins,
-                &in_use,
-                measurement,
-                &bun_globals,
+                probes_complete,
+                pins_incomplete.as_deref(),
+                size_bytes.is_some(),
             );
 
             let key = copy.root.to_string_lossy().to_string();
@@ -168,7 +247,7 @@ impl Scanner for RuntimesScanner {
                 copy.runtime.as_str()
             };
             let title = format!("{} {} {}", copy.manager, display_name, copy.version);
-            let detail = build_detail(&copy, &pick.picked_by, &decision, measurement);
+            let detail = build_detail(&copy, &used_by, &unchecked, size_bytes);
 
             let mut meta = serde_json::Map::new();
             meta.insert("manager".into(), json!(copy.manager));
@@ -177,44 +256,44 @@ impl Scanner for RuntimesScanner {
             meta.insert("version".into(), json!(copy.version));
             meta.insert("aliases".into(), json!(copy.aliases));
             meta.insert("picked_by".into(), json!(pick.picked_by));
-            meta.insert(
-                "size_bytes".into(),
-                json!(measurement.complete.then_some(measurement.bytes)),
-            );
-            meta.insert("complete".into(), json!(measurement.complete));
+            if !pick.shim_shells.is_empty() {
+                meta.insert("shim_shells".into(), json!(pick.shim_shells));
+            }
+            meta.insert("size_bytes".into(), json!(size_bytes));
+            meta.insert("complete".into(), json!(size_bytes.is_some()));
 
             if copy.manager == "homebrew" {
                 meta.insert("formula".into(), json!(copy.raw_tool));
             }
             if !matched_pins.is_empty() {
-                let pin_labels: Vec<String> = matched_pins.iter().map(|p| p.label()).collect();
+                let pin_labels: Vec<String> = matched_pins.iter().map(MatchedPin::label).collect();
                 meta.insert("pinned_by".into(), json!(pin_labels));
+            }
+            if !used_by.is_empty() {
+                meta.insert("used_by".into(), json!(used_by));
+            }
+            if !unchecked.is_empty() {
+                meta.insert("unchecked".into(), json!(unchecked));
             }
             if let Some(r) = &copy.rustup {
                 meta.insert("is_default".into(), json!(r.is_default));
+                meta.insert("is_active".into(), json!(r.is_active));
                 if !r.overrides.is_empty() {
                     meta.insert("overridden_by".into(), json!(r.overrides));
                 }
-            }
-            if let Some(reason) = &decision.kept_because {
-                meta.insert("kept_because".into(), json!(reason));
             }
 
             let mut finding = Finding::new(FindingKind::RuntimeVersion, &key, title)
                 .detail(detail)
                 .path(copy.root.clone())
-                .severity(decision.severity)
+                .severity(Severity::Info)
                 .meta(Value::Object(meta));
 
-            if let Some(remedy) = decision.remedy {
-                finding = finding.remedy(remedy);
+            if let Some(bytes) = size_bytes {
+                finding = finding.size(bytes);
             }
-            if measurement.complete {
-                finding = finding.size(measurement.bytes);
-            } else {
-                finding = finding.coverage(
-                    "Incomplete directory measurement; allocation and reclaimability are unavailable.",
-                );
+            if !unchecked.is_empty() {
+                finding = finding.coverage(format!("Not checked: {}.", unchecked.join("; ")));
             }
 
             ctx.emit(finding).await;
@@ -223,15 +302,11 @@ impl Scanner for RuntimesScanner {
                 by_runtime
                     .entry(copy.runtime.clone())
                     .or_default()
-                    .push(EvaluatedCopy {
-                        copy,
-                        picked_by: pick.picked_by,
-                    });
+                    .push(EvaluatedCopy { copy, pick });
             }
         }
 
-        // Flag runtimes that exist across more than one manager, naming every
-        // copy, its version, and which shells pick it.
+        // Flag runtimes installed across more than one manager.
         for (runtime, copies) in by_runtime {
             if ctx.cancelled() {
                 break;
@@ -244,8 +319,8 @@ impl Scanner for RuntimesScanner {
             let copy_descriptions: Vec<String> = copies
                 .iter()
                 .map(|c| {
-                    let who = if !c.picked_by.is_empty() {
-                        format!("picked by {}", c.picked_by.join(", "))
+                    let who = if let Some(text) = shell_text(&c.copy, &c.pick) {
+                        text
                     } else if probes_complete {
                         "not picked by any shell".to_string()
                     } else {
@@ -261,7 +336,8 @@ impl Scanner for RuntimesScanner {
                         "manager": c.copy.manager,
                         "version": c.copy.version,
                         "path": c.copy.root,
-                        "picked_by": c.picked_by,
+                        "picked_by": c.pick.picked_by,
+                        "shim_shells": c.pick.shim_shells,
                     })
                 })
                 .collect();
@@ -286,33 +362,132 @@ impl Scanner for RuntimesScanner {
             ctx.emit(finding).await;
         }
 
+        tracing::debug!(
+            elapsed_ms = scan_started.elapsed().as_millis() as u64,
+            "runtimes scan finished"
+        );
         Ok(())
     }
 }
 
+fn shell_text(copy: &RuntimeCopy, pick: &ShellPickInfo) -> Option<String> {
+    let mut parts = Vec::new();
+    if !pick.picked_by.is_empty() {
+        parts.push(format!("picked by {}", pick.picked_by.join(", ")));
+    }
+    if !pick.shim_shells.is_empty() {
+        parts.push(format!(
+            "{} may pick it through the {} shim",
+            pick.shim_shells.join(", "),
+            copy.manager
+        ));
+    }
+    (!parts.is_empty()).then(|| parts.join("; "))
+}
+
+fn summarize_usage(
+    copy: &RuntimeCopy,
+    pick: &ShellPickInfo,
+    matched_pins: &[MatchedPin],
+    probes_complete: bool,
+    pins_incomplete: Option<&str>,
+    size_complete: bool,
+) -> (Vec<String>, Vec<String>) {
+    let mut used_by = Vec::new();
+    let mut unchecked = Vec::new();
+
+    if !probes_complete {
+        unchecked.push("shell PATH probes incomplete".into());
+    }
+    if let Some(reason) = pins_incomplete {
+        unchecked.push(reason.to_string());
+    }
+    if !size_complete {
+        unchecked.push("incomplete directory measurement".into());
+    }
+
+    if copy.manager == "rustup" {
+        if let Some(r) = &copy.rustup {
+            if r.settings_unreadable {
+                unchecked.push("could not read ~/.rustup/settings.toml".into());
+            }
+            match (r.is_active, r.is_default) {
+                (Some(true), Some(true)) => used_by.push("active default rustup toolchain".into()),
+                (Some(true), _) => used_by.push("active rustup toolchain".into()),
+                (_, Some(true)) => used_by.push("default rustup toolchain".into()),
+                _ => {}
+            }
+            if r.is_default.is_none() || r.is_active.is_none() {
+                unchecked.push("could not confirm active/default rustup toolchain".into());
+            }
+            if r.is_default == Some(false)
+                && r.is_active == Some(false)
+                && !pick.picked_by.is_empty()
+            {
+                used_by.push(format!("picked by {}", pick.picked_by.join(", ")));
+            }
+            if !r.overrides.is_empty() {
+                used_by.push(format!("rustup override ({})", r.overrides.join(", ")));
+            }
+        }
+    } else {
+        used_by.extend(shell_text(copy, pick));
+    }
+
+    let defaults: Vec<String> = matched_pins
+        .iter()
+        .filter(|p| p.is_default)
+        .map(MatchedPin::label)
+        .collect();
+    if !defaults.is_empty() {
+        used_by.push(defaults.join(", "));
+    }
+
+    let project_pins: Vec<String> = matched_pins
+        .iter()
+        .filter(|p| !p.is_default)
+        .map(MatchedPin::label)
+        .collect();
+    if !project_pins.is_empty() {
+        if project_pins.len() <= 3 {
+            used_by.push(format!("pinned by project {}", project_pins.join(", ")));
+        } else {
+            used_by.push(format!(
+                "pinned by project {} (+{} more)",
+                project_pins[..3].join(", "),
+                project_pins.len() - 3
+            ));
+        }
+    }
+
+    (used_by, unchecked)
+}
+
+/// Names what was checked, so the row does not read as proof of no use.
+const NO_USE_FOUND: &str = "No use found in shells or version files; \
+     virtual environments and running programs are not checked";
+
 fn build_detail(
     copy: &RuntimeCopy,
-    picked_by: &[String],
-    decision: &policy::RemovalDecision,
-    measurement: crate::scan::sizing::SharedSize,
+    used_by: &[String],
+    unchecked: &[String],
+    size_bytes: Option<u64>,
 ) -> String {
     let mut parts = Vec::new();
     parts.push(copy.version.clone());
     if !copy.aliases.is_empty() {
         parts.push(format!("aliases: {}", copy.aliases.join(", ")));
     }
-    if !picked_by.is_empty() {
-        parts.push(format!("picked by {}", picked_by.join(", ")));
-    }
-    if let Some(reason) = &decision.kept_because {
-        parts.push(format!("kept: {reason}"));
-    } else if decision.remedy.is_some() {
-        parts.push("unused (no shell picks it, unpinned, not open)".into());
-    }
-    if measurement.complete {
-        parts.push(format!("{} bytes on disk", measurement.bytes));
+    if !used_by.is_empty() {
+        parts.push(used_by.join("; "));
     } else {
-        parts.push("incomplete directory measurement".into());
+        parts.push(NO_USE_FOUND.into());
+    }
+    if !unchecked.is_empty() {
+        parts.push(format!("not checked: {}", unchecked.join("; ")));
+    }
+    if let Some(bytes) = size_bytes {
+        parts.push(format!("{bytes} bytes on disk"));
     }
     parts.join(" — ")
 }

@@ -1,37 +1,142 @@
-//! Discovery of installed runtime copies across version managers, uv-managed
-//! Pythons, standalone Bun, Homebrew Cellar/opt, and rustup toolchains.
+//! Discovery of installed language runtime copies across version managers
+//! (nvm, fnm, Volta, mise, asdf, pyenv, uv, rustup), standalone Bun, and
+//! Homebrew Cellar/opt.
 //!
-//! Directory-based managers list only real directories (never following
-//! symlinks), recording symlink names as `aliases`. Standalone launcher paths
-//! only count when they are regular files or symlinks resolving inside their
-//! own home directory (so `~/.bun/bin/bun -> ~/.local/share/mise/shims/bun` is
-//! ignored as a mise shim, not a standalone Bun copy).
+//! Only real installs are listed: each version directory name must match the
+//! manager's naming rules, the expected executable must live inside that root,
+//! and custom manager roots (`MISE_*`, `XDG_*`, `RUSTUP_*`, Homebrew prefix)
+//! are checked so unrelated folders are never listed.
 
 use std::collections::{BTreeMap, HashMap};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::time::Duration;
 
-use crate::scan::sizing::{du_blocks_shared, size_from_trees, SharedSize};
-use crate::scan::walk::DirTree;
+use tokio_util::sync::CancellationToken;
+
+use crate::config::Paths;
+use crate::runner::CommandRunner;
+use crate::scan::global_tools::util;
+use crate::scan::sizing::du_blocks_shared;
 use crate::scan::ScanCtx;
 
 use super::pins::rust_spec_matches;
+
+const MANAGER_QUERY_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Process environment overrides that change where `mise` or `rustup` store
+/// installs or config. Captured only on a real host (`runner.is_real()`) so
+/// tests stay isolated from the developer's environment.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ManagerEnv {
+    pub mise_installs_dir: Option<PathBuf>,
+    pub mise_data_dir: Option<PathBuf>,
+    pub xdg_data_home: Option<PathBuf>,
+    pub mise_global_config_file: Option<PathBuf>,
+    pub mise_config_dir: Option<PathBuf>,
+    pub xdg_config_home: Option<PathBuf>,
+    pub mise_shims_dir: Option<PathBuf>,
+    pub rustup_home: Option<PathBuf>,
+    pub rustup_toolchain: Option<String>,
+}
+
+impl ManagerEnv {
+    pub(crate) fn for_runner(is_real: bool) -> Self {
+        if !is_real {
+            return Self::default();
+        }
+        let env_path = |key: &str| {
+            std::env::var_os(key)
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+        };
+        let env_str = |key: &str| {
+            std::env::var(key)
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        };
+        Self {
+            mise_installs_dir: env_path("MISE_INSTALLS_DIR"),
+            mise_data_dir: env_path("MISE_DATA_DIR"),
+            xdg_data_home: env_path("XDG_DATA_HOME"),
+            mise_global_config_file: env_path("MISE_GLOBAL_CONFIG_FILE"),
+            mise_config_dir: env_path("MISE_CONFIG_DIR"),
+            xdg_config_home: env_path("XDG_CONFIG_HOME"),
+            mise_shims_dir: env_path("MISE_SHIMS_DIR"),
+            rustup_home: env_path("RUSTUP_HOME"),
+            rustup_toolchain: env_str("RUSTUP_TOOLCHAIN"),
+        }
+    }
+
+    pub(crate) fn mise_data_dir(&self, paths: &Paths) -> PathBuf {
+        if let Some(d) = &self.mise_data_dir {
+            return expand_env_path(d, paths);
+        }
+        if let Some(xdg) = &self.xdg_data_home {
+            return expand_env_path(xdg, paths).join("mise");
+        }
+        paths.expand("~/.local/share/mise")
+    }
+
+    pub(crate) fn mise_installs_dir(&self, paths: &Paths) -> PathBuf {
+        if let Some(d) = &self.mise_installs_dir {
+            return expand_env_path(d, paths);
+        }
+        self.mise_data_dir(paths).join("installs")
+    }
+
+    pub(crate) fn mise_shims_dir(&self, paths: &Paths) -> PathBuf {
+        if let Some(d) = &self.mise_shims_dir {
+            return expand_env_path(d, paths);
+        }
+        self.mise_data_dir(paths).join("shims")
+    }
+
+    pub(crate) fn mise_global_config_files(&self, paths: &Paths) -> Vec<PathBuf> {
+        if let Some(f) = &self.mise_global_config_file {
+            return vec![expand_env_path(f, paths)];
+        }
+        let cfg_dir = if let Some(d) = &self.mise_config_dir {
+            expand_env_path(d, paths)
+        } else if let Some(xdg) = &self.xdg_config_home {
+            expand_env_path(xdg, paths).join("mise")
+        } else {
+            paths.expand("~/.config/mise")
+        };
+        vec![
+            cfg_dir.join("config.toml"),
+            cfg_dir.join("config.local.toml"),
+        ]
+    }
+
+    pub(crate) fn rustup_home(&self, paths: &Paths) -> PathBuf {
+        if let Some(d) = &self.rustup_home {
+            return expand_env_path(d, paths);
+        }
+        paths.expand("~/.rustup")
+    }
+}
+
+fn expand_env_path(path: &Path, paths: &Paths) -> PathBuf {
+    path.to_str()
+        .map(|s| paths.expand(s))
+        .unwrap_or_else(|| path.to_path_buf())
+}
 
 #[derive(Clone, Debug)]
 pub(crate) struct RuntimeCopy {
     pub manager: String,
     pub runtime: String,
-    /// Manager-native tool identifier (e.g. mise's `installs/<raw_tool>`,
-    /// Homebrew formula name `python@3.15`, or `"bunx"` for standalone bunx).
+    /// Manager-native identifier (e.g. Homebrew formula `python@3.15` or `bunx`).
     pub raw_tool: String,
-    /// Executable command checked against shell probes and carried in
-    /// `Guard::UnusedRuntime`.
+    /// Executable command checked against shell probes.
     pub command: String,
     pub version: String,
     pub root: PathBuf,
     pub aliases: Vec<String>,
     /// True for primary runtime copies; false for helper launchers like
-    /// standalone `bunx` so they don't generate bogus cross-manager conflicts.
+    /// standalone `bunx` so they do not trigger bogus duplicate findings.
     pub primary_copy: bool,
     pub rustup: Option<RustupMeta>,
 }
@@ -39,11 +144,16 @@ pub(crate) struct RuntimeCopy {
 #[derive(Clone, Debug)]
 pub(crate) struct RustupMeta {
     pub is_default: Option<bool>,
+    pub is_active: Option<bool>,
     pub overrides: Vec<String>,
     pub settings_unreadable: bool,
 }
 
 /// Normalize a runtime/plugin name to `(canonical_runtime, probe_command)`.
+const LANGUAGE_RUNTIMES: &[&str] = &[
+    "node", "python", "bun", "go", "ruby", "deno", "java", "rust",
+];
+
 pub(crate) fn normalize_runtime(raw: &str) -> (String, String) {
     let lower = raw.to_ascii_lowercase();
     match lower.as_str() {
@@ -56,6 +166,252 @@ pub(crate) fn normalize_runtime(raw: &str) -> (String, String) {
         "java" | "openjdk" => ("java".into(), "java".into()),
         "rust" | "rustc" => ("rust".into(), "rustc".into()),
         _ => (lower.clone(), lower),
+    }
+}
+
+fn is_version_chars(s: &str) -> bool {
+    !s.is_empty()
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b'+'))
+}
+
+fn starts_with_semver_like(s: &str) -> bool {
+    s.chars().next().is_some_and(|c| c.is_ascii_digit()) && is_version_chars(s)
+}
+
+fn is_iso_date(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() == 10
+        && b[4] == b'-'
+        && b[7] == b'-'
+        && b[..4].iter().all(u8::is_ascii_digit)
+        && b[5..7].iter().all(u8::is_ascii_digit)
+        && b[8..10].iter().all(u8::is_ascii_digit)
+}
+
+/// Whether `dir_name` parses as a valid version or toolchain name for
+/// `manager`. Rejects arbitrary folders such as `Documents` or `notes`.
+pub(crate) fn is_valid_version_name(manager: &str, dir_name: &str) -> bool {
+    if dir_name.is_empty()
+        || dir_name.starts_with('.')
+        || dir_name.contains('/')
+        || dir_name.contains('\\')
+    {
+        return false;
+    }
+    match manager {
+        "nvm" => {
+            let s = dir_name.strip_prefix("iojs-").unwrap_or(dir_name);
+            let Some(rest) = s.strip_prefix('v').or_else(|| s.strip_prefix('V')) else {
+                return false;
+            };
+            starts_with_semver_like(rest)
+        }
+        "fnm" | "volta" => {
+            let rest = dir_name
+                .strip_prefix('v')
+                .or_else(|| dir_name.strip_prefix('V'))
+                .unwrap_or(dir_name);
+            starts_with_semver_like(rest)
+        }
+        "pyenv" => {
+            if starts_with_semver_like(dir_name) {
+                return true;
+            }
+            const PYENV_PREFIXES: &[&str] = &[
+                "pypy",
+                "cpython",
+                "miniconda",
+                "anaconda",
+                "mambaforge",
+                "miniforge",
+                "pyston",
+                "graalpy",
+                "stackless",
+                "jython",
+                "ironpython",
+                "micropython",
+                "activepython",
+                "nogil",
+            ];
+            let lower = dir_name.to_ascii_lowercase();
+            PYENV_PREFIXES.iter().any(|p| {
+                lower.strip_prefix(p).is_some_and(|rest| {
+                    rest.starts_with(|c: char| c.is_ascii_digit())
+                        || rest.starts_with('-') && rest.len() > 1
+                })
+            }) && is_version_chars(dir_name)
+        }
+        "uv" => {
+            let mut parts = dir_name.split('-');
+            let (Some(impl_name), Some(ver)) = (parts.next(), parts.next()) else {
+                return false;
+            };
+            !impl_name.is_empty()
+                && impl_name.bytes().all(|b| b.is_ascii_alphabetic())
+                && starts_with_semver_like(ver)
+                && ver.contains('.')
+        }
+        "rustup" => {
+            for ch in ["stable", "beta", "nightly"] {
+                if dir_name == ch {
+                    return true;
+                }
+                if let Some(rest) = dir_name.strip_prefix(ch).and_then(|r| r.strip_prefix('-')) {
+                    if let Some((_, tail)) = rest
+                        .split_at_checked(10)
+                        .filter(|(date, _)| is_iso_date(date))
+                    {
+                        return tail.is_empty()
+                            || (tail.starts_with('-') && is_version_chars(&tail[1..]));
+                    }
+                    return rest.contains('-') && is_version_chars(rest);
+                }
+            }
+            let (head, tail) = match dir_name.split_once('-') {
+                Some((h, t)) => (h, Some(t)),
+                None => (dir_name, None),
+            };
+            let head_ok = head.contains('.')
+                && head
+                    .split('.')
+                    .all(|seg| !seg.is_empty() && seg.bytes().all(|b| b.is_ascii_digit()));
+            head_ok && tail.is_none_or(|t| !t.is_empty() && is_version_chars(t))
+        }
+        "mise" | "asdf" => {
+            let rest = dir_name
+                .strip_prefix('v')
+                .or_else(|| dir_name.strip_prefix('V'))
+                .unwrap_or(dir_name);
+            if starts_with_semver_like(rest) {
+                return true;
+            }
+            if let Some((prefix, ver)) = dir_name.split_once('-') {
+                let p = prefix.to_ascii_lowercase();
+                let known_flavor = matches!(
+                    p.as_str(),
+                    "temurin"
+                        | "corretto"
+                        | "zulu"
+                        | "openjdk"
+                        | "graalvm"
+                        | "liberica"
+                        | "sapmachine"
+                        | "semeru"
+                        | "oracle"
+                        | "dragonwell"
+                        | "kona"
+                        | "mandrel"
+                        | "cpython"
+                        | "pypy"
+                        | "truffleruby"
+                        | "jruby"
+                        | "mruby"
+                        | "nightly"
+                        | "beta"
+                        | "stable"
+                        | "lts"
+                ) || p.starts_with("pypy")
+                    || p.starts_with("miniconda")
+                    || p.starts_with("anaconda");
+                if known_flavor && starts_with_semver_like(ver) {
+                    return true;
+                }
+            }
+            false
+        }
+        "homebrew" => {
+            dir_name == "HEAD" || dir_name.starts_with("HEAD-") || starts_with_semver_like(dir_name)
+        }
+        "standalone" => dir_name == "unknown",
+        _ => false,
+    }
+}
+
+/// True when `candidate` is an executable file physically inside `real_root`.
+fn is_executable_inside(candidate: &Path, real_root: &Path) -> bool {
+    std::fs::canonicalize(candidate).is_ok_and(|real| {
+        real.starts_with(real_root)
+            && std::fs::metadata(&real)
+                .is_ok_and(|m| m.is_file() && (m.permissions().mode() & 0o111) != 0)
+    })
+}
+
+/// Verify that `root` contains the expected executable for `(manager, runtime,
+/// raw_tool, command)` as an executable regular file or an in-root symlink.
+pub(crate) fn has_expected_executable(
+    manager: &str,
+    runtime: &str,
+    raw_tool: &str,
+    command: &str,
+    root: &Path,
+) -> bool {
+    let Ok(real_root) = std::fs::canonicalize(root) else {
+        return false;
+    };
+    if !real_root.is_dir() {
+        return false;
+    }
+
+    let check_any = |rels: &[&str]| {
+        rels.iter()
+            .any(|rel| is_executable_inside(&root.join(rel), &real_root))
+    };
+
+    let check_python_in_bin = || {
+        if check_any(&["bin/python3", "bin/python"]) {
+            return true;
+        }
+        let Ok(entries) = std::fs::read_dir(root.join("bin")) else {
+            return false;
+        };
+        entries.flatten().any(|e| {
+            let name = e.file_name();
+            let s = name.to_string_lossy();
+            s.starts_with("python3.") && is_executable_inside(&e.path(), &real_root)
+        })
+    };
+
+    match manager {
+        "nvm" | "volta" => check_any(&["bin/node"]),
+        "fnm" => check_any(&["installation/bin/node", "bin/node"]),
+        "pyenv" | "uv" => check_python_in_bin(),
+        "rustup" => check_any(&["bin/rustc"]),
+        "mise" | "asdf" | "homebrew" => match runtime {
+            "node" => check_any(&["bin/node"]),
+            "python" => {
+                check_python_in_bin()
+                    || (manager == "homebrew" && check_any(&["libexec/bin/python3"]))
+            }
+            "bun" => check_any(&["bin/bun"]),
+            "go" => check_any(&["bin/go", "libexec/bin/go"]),
+            "ruby" => check_any(&["bin/ruby"]),
+            "deno" => check_any(&["bin/deno"]),
+            "java" => check_any(&[
+                "bin/java",
+                "Contents/Home/bin/java",
+                "libexec/openjdk.jdk/Contents/Home/bin/java",
+            ]),
+            "rust" => check_any(&["bin/rustc"]),
+            _ => {
+                let by_cmd = root.join("bin").join(command);
+                let by_raw = root.join("bin").join(raw_tool);
+                let top_cmd = root.join(command);
+                if is_executable_inside(&by_cmd, &real_root)
+                    || is_executable_inside(&by_raw, &real_root)
+                    || is_executable_inside(&top_cmd, &real_root)
+                {
+                    return true;
+                }
+                std::fs::read_dir(root.join("bin"))
+                    .ok()
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .any(|e| is_executable_inside(&e.path(), &real_root))
+            }
+        },
+        _ => false,
     }
 }
 
@@ -100,16 +456,16 @@ pub(crate) fn list_real_versions(dir: &Path) -> Vec<(PathBuf, Vec<String>)> {
         .collect()
 }
 
-/// A standalone launcher path counts as a copy owned by `owner_home` ONLY when
-/// it is a regular file or a symlink whose resolved target is an existing file
-/// inside `owner_home`. Symlinks pointing elsewhere (e.g. `~/.bun/bin/bun ->
-/// ~/.local/share/mise/shims/bun`) are not standalone copies.
+/// A standalone launcher path counts as a copy owned by `owner_home` only when
+/// it is an executable regular file or a symlink resolving to an executable
+/// file inside `owner_home`. Symlinks pointing elsewhere (such as a mise shim)
+/// are ignored.
 pub(crate) fn is_standalone_launcher(path: &Path, owner_home: &Path) -> bool {
     let Ok(meta) = std::fs::symlink_metadata(path) else {
         return false;
     };
     if meta.file_type().is_file() {
-        return true;
+        return (meta.permissions().mode() & 0o111) != 0;
     }
     if meta.file_type().is_symlink() {
         let (Ok(real_target), Ok(real_home)) = (
@@ -118,13 +474,32 @@ pub(crate) fn is_standalone_launcher(path: &Path, owner_home: &Path) -> bool {
         ) else {
             return false;
         };
-        return real_target.is_file() && real_target.starts_with(&real_home);
+        return real_target.starts_with(&real_home)
+            && std::fs::metadata(&real_target)
+                .ok()
+                .is_some_and(|m| m.is_file() && (m.permissions().mode() & 0o111) != 0);
     }
     false
 }
 
+/// The existing directories in `dirs`, each physical directory once.
+fn distinct_dirs(dirs: &[PathBuf]) -> Vec<PathBuf> {
+    let mut seen = Vec::new();
+    let mut out = Vec::new();
+    for dir in dirs {
+        match std::fs::canonicalize(dir) {
+            Ok(real) if real.is_dir() && !seen.contains(&real) => {
+                seen.push(real);
+                out.push(dir.clone());
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
 /// Discover every runtime copy across all supported managers and sources.
-pub(crate) async fn discover_all(ctx: &ScanCtx) -> Vec<RuntimeCopy> {
+pub(crate) async fn discover_all(ctx: &ScanCtx, env: &ManagerEnv) -> Vec<RuntimeCopy> {
     let mut copies = Vec::new();
 
     // nvm: ~/.nvm/versions/node/vX.Y.Z
@@ -155,15 +530,14 @@ pub(crate) async fn discover_all(ctx: &ScanCtx) -> Vec<RuntimeCopy> {
         );
     }
 
-    // mise: ~/.local/share/mise/installs/<runtime>/<v> (or legacy ~/.mise)
-    for cand in [
-        ctx.paths.expand("~/.local/share/mise"),
-        ctx.paths.expand("~/.mise"),
-    ] {
-        if cand.is_dir() {
-            collect_multi_runtime_manager("mise", &cand.join("installs"), &mut copies);
-            break;
-        }
+    // mise: custom env root plus default and legacy locations.
+    let mise_dirs = [
+        env.mise_installs_dir(&ctx.paths),
+        ctx.paths.expand("~/.local/share/mise/installs"),
+        ctx.paths.expand("~/.mise/installs"),
+    ];
+    for installs in distinct_dirs(&mise_dirs) {
+        collect_multi_runtime_manager("mise", &installs, &mut copies);
     }
 
     // asdf: ~/.asdf/installs/<plugin>/<v>
@@ -187,13 +561,13 @@ pub(crate) async fn discover_all(ctx: &ScanCtx) -> Vec<RuntimeCopy> {
     // Standalone Bun: ~/.bun/bin/bun (and separate ~/.bun/bin/bunx if owned)
     collect_standalone_bun(ctx, &mut copies);
 
-    // Homebrew runtimes (inventory only): <prefix>/Cellar/<formula>/<ver>
+    // Homebrew runtimes: <prefix>/Cellar/<formula>/<ver>
     if let Some(prefix) = homebrew_prefix(ctx) {
         collect_homebrew_runtimes(&prefix, &mut copies);
     }
 
-    // rustup: ~/.rustup/toolchains/<name>
-    collect_rustup(ctx, &mut copies).await;
+    // rustup: custom RUSTUP_HOME and ~/.rustup/toolchains/<name>
+    collect_rustup(ctx, env, &mut copies).await;
 
     copies
 }
@@ -210,6 +584,12 @@ fn collect_versions_dir(
             .file_name()
             .map(|s| s.to_string_lossy().to_string())
             .unwrap_or_default();
+        if !is_valid_version_name(manager, &version) {
+            continue;
+        }
+        if !has_expected_executable(manager, &runtime, raw_runtime, &command, &path) {
+            continue;
+        }
         out.push(RuntimeCopy {
             manager: manager.to_string(),
             runtime: runtime.clone(),
@@ -238,7 +618,8 @@ fn collect_multi_runtime_manager(manager: &str, installs_dir: &Path, out: &mut V
             let path = e.path();
             std::fs::symlink_metadata(&path)
                 .ok()
-                .filter(|m| m.file_type().is_dir())
+                .filter(|m| m.file_type().is_dir() || m.file_type().is_symlink())
+                .filter(|_| path.is_dir())
                 .map(|_| path)
         })
         .collect();
@@ -248,6 +629,11 @@ fn collect_multi_runtime_manager(manager: &str, installs_dir: &Path, out: &mut V
             .file_name()
             .map(|s| s.to_string_lossy().to_string())
             .unwrap_or_default();
+        // These managers also install plain tools (ripgrep, jq). Their command
+        // names are unknown here, so a "no use found" row could be wrong.
+        if !LANGUAGE_RUNTIMES.contains(&normalize_runtime(&raw_tool).0.as_str()) {
+            continue;
+        }
         collect_versions_dir(manager, &raw_tool, &rd, out);
     }
 }
@@ -271,6 +657,12 @@ fn collect_uv_pythons(uv_python_dir: &Path, out: &mut Vec<RuntimeCopy>) {
             .file_name()
             .map(|s| s.to_string_lossy().to_string())
             .unwrap_or_default();
+        if !is_valid_version_name("uv", &dir_name) {
+            continue;
+        }
+        if !has_expected_executable("uv", "python", &dir_name, "python3", &path) {
+            continue;
+        }
         let version = parse_uv_python_version(&dir_name);
         out.push(RuntimeCopy {
             manager: "uv".to_string(),
@@ -319,9 +711,8 @@ fn collect_standalone_bun(ctx: &ScanCtx, out: &mut Vec<RuntimeCopy>) {
     }
 }
 
-/// Resolve Homebrew prefix. When `config.tools.homebrew_prefix` is explicitly
-/// set, only that prefix is used (never falling back to the host's
-/// `/opt/homebrew`), so tests stay isolated from the developer's Mac.
+/// Resolve Homebrew prefix. When `config.tools.homebrew_prefix` is set, only
+/// that prefix is used so tests stay isolated from the host machine.
 fn homebrew_prefix(ctx: &ScanCtx) -> Option<PathBuf> {
     match &ctx.config.tools.homebrew_prefix {
         Some(p) => {
@@ -332,8 +723,6 @@ fn homebrew_prefix(ctx: &ScanCtx) -> Option<PathBuf> {
     }
 }
 
-/// Match Homebrew runtime formulae (`node`, `node@N`, `python@N`, `go`, `ruby`,
-/// `deno`, `bun`, `openjdk`, plus versioned variants) to `(runtime, command)`.
 fn homebrew_runtime_formula(formula: &str) -> Option<(&'static str, &'static str)> {
     let base = match formula.split_once('@') {
         Some((b, suffix)) if !suffix.is_empty() => b,
@@ -358,7 +747,6 @@ fn collect_homebrew_runtimes(prefix: &Path, out: &mut Vec<RuntimeCopy>) {
         return;
     };
 
-    // Map canonical Cellar version dir -> Homebrew `opt/` symlink names.
     let mut opt_aliases: HashMap<PathBuf, Vec<String>> = HashMap::new();
     if let Ok(opt_entries) = std::fs::read_dir(prefix.join("opt")) {
         for entry in opt_entries.flatten() {
@@ -403,6 +791,9 @@ fn collect_homebrew_runtimes(prefix: &Path, out: &mut Vec<RuntimeCopy>) {
                 .file_name()
                 .map(|s| s.to_string_lossy().to_string())
                 .unwrap_or_default();
+            if !is_valid_version_name("homebrew", &version) {
+                continue;
+            }
             let canonical = std::fs::canonicalize(&ver_path).unwrap_or_else(|_| ver_path.clone());
             if let Some(opts) = opt_aliases.get(&canonical) {
                 aliases.extend(opts.iter().cloned());
@@ -427,14 +818,13 @@ fn collect_homebrew_runtimes(prefix: &Path, out: &mut Vec<RuntimeCopy>) {
 #[derive(Default)]
 struct RustupSettings {
     default_toolchain: Option<String>,
-    /// `(directory, toolchain_spec)` pairs from `[overrides]`.
     overrides: Vec<(String, String)>,
     unreadable: bool,
 }
 
 fn read_rustup_settings(rustup_dir: &Path) -> RustupSettings {
     let path = rustup_dir.join("settings.toml");
-    let text = match std::fs::read_to_string(&path) {
+    let text = match util::read_regular_text(&path) {
         Ok(t) => t,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return RustupSettings::default(),
         Err(_) => {
@@ -470,9 +860,9 @@ fn read_rustup_settings(rustup_dir: &Path) -> RustupSettings {
     }
 }
 
-/// Parse one line of `rustup toolchain list`, handling both legacy `(default)`
-/// and newer `(active, default)` / `(override)` annotations.
-pub(crate) fn parse_rustup_toolchain_line(line: &str) -> Option<(String, bool)> {
+/// Parse one line of `rustup toolchain list`, returning `(name, is_default,
+/// is_active)` for `(default)`, `(active, default)`, `(active)`, etc.
+pub(crate) fn parse_rustup_toolchain_line(line: &str) -> Option<(String, bool, bool)> {
     let line = line.trim();
     if line.is_empty() {
         return None;
@@ -484,61 +874,112 @@ pub(crate) fn parse_rustup_toolchain_line(line: &str) -> Option<(String, bool)> 
     if name.is_empty() {
         return None;
     }
-    let is_default = rest
-        .trim_start_matches('(')
-        .trim_end_matches(')')
-        .split(',')
-        .any(|tok| tok.trim() == "default");
-    Some((name.to_string(), is_default))
+    let inner = rest.trim_start_matches('(').trim_end_matches(')');
+    let tokens: Vec<&str> = inner.split(',').map(str::trim).collect();
+    Some((
+        name.to_string(),
+        tokens.contains(&"default"),
+        tokens.contains(&"active"),
+    ))
 }
 
-async fn collect_rustup(ctx: &ScanCtx, out: &mut Vec<RuntimeCopy>) {
-    let rustup_dir = ctx.paths.expand("~/.rustup");
+async fn query_rustup_list(
+    runner: &dyn CommandRunner,
+    token: &CancellationToken,
+) -> Option<BTreeMap<String, (bool, bool)>> {
+    let out_cmd = tokio::time::timeout(
+        MANAGER_QUERY_TIMEOUT,
+        runner.run("rustup", &["toolchain", "list"], token),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    if !out_cmd.success() {
+        return None;
+    }
+    let mut map = BTreeMap::new();
+    for line in out_cmd.stdout_str().lines() {
+        if let Some((name, is_def, is_act)) = parse_rustup_toolchain_line(line) {
+            map.insert(name, (is_def, is_act));
+        }
+    }
+    Some(map)
+}
+
+fn build_rustup_meta(
+    name: &str,
+    settings: &RustupSettings,
+    list: Option<&BTreeMap<String, (bool, bool)>>,
+    env: &ManagerEnv,
+) -> RustupMeta {
+    let from_list = list.and_then(|m| m.get(name).copied());
+    let from_settings_default = settings
+        .default_toolchain
+        .as_deref()
+        .map(|def| rust_spec_matches(name, def));
+    let is_default = match (from_list.map(|(d, _)| d), from_settings_default) {
+        (Some(true), _) | (_, Some(true)) => Some(true),
+        (Some(false), _) | (_, Some(false)) => Some(false),
+        (None, None) => None,
+    };
+    let from_env_active = env
+        .rustup_toolchain
+        .as_deref()
+        .is_some_and(|tc| rust_spec_matches(name, tc));
+    let is_active = if from_env_active {
+        Some(true)
+    } else {
+        from_list.map(|(_, a)| a)
+    };
+    let matching_overrides: Vec<String> = settings
+        .overrides
+        .iter()
+        .filter(|(_, spec)| rust_spec_matches(name, spec))
+        .map(|(dir, spec)| format!("{dir} ({spec})"))
+        .collect();
+
+    RustupMeta {
+        is_default,
+        is_active,
+        overrides: matching_overrides,
+        settings_unreadable: settings.unreadable,
+    }
+}
+
+async fn collect_rustup(ctx: &ScanCtx, env: &ManagerEnv, out: &mut Vec<RuntimeCopy>) {
+    let homes = [env.rustup_home(&ctx.paths), ctx.paths.expand("~/.rustup")];
+    for rustup_dir in distinct_dirs(&homes) {
+        collect_rustup_home(ctx, env, &rustup_dir, out).await;
+    }
+}
+
+async fn collect_rustup_home(
+    ctx: &ScanCtx,
+    env: &ManagerEnv,
+    rustup_dir: &Path,
+    out: &mut Vec<RuntimeCopy>,
+) {
     let toolchains_dir = rustup_dir.join("toolchains");
     let versions = list_real_versions(&toolchains_dir);
     if versions.is_empty() {
         return;
     }
 
-    let settings = read_rustup_settings(&rustup_dir);
-
-    let mut list_defaults: BTreeMap<String, bool> = BTreeMap::new();
-    if let Ok(out_cmd) = ctx
-        .runner
-        .run("rustup", &["toolchain", "list"], &ctx.token)
-        .await
-    {
-        if out_cmd.success() {
-            for line in out_cmd.stdout_str().lines() {
-                if let Some((name, is_def)) = parse_rustup_toolchain_line(line) {
-                    list_defaults.insert(name, is_def);
-                }
-            }
-        }
-    }
+    let settings = read_rustup_settings(rustup_dir);
+    let list = query_rustup_list(ctx.runner.as_ref(), &ctx.token).await;
 
     for (path, aliases) in versions {
         let name = path
             .file_name()
             .map(|s| s.to_string_lossy().to_string())
             .unwrap_or_default();
-        let from_list = list_defaults.get(&name).copied();
-        let from_settings = settings
-            .default_toolchain
-            .as_deref()
-            .map(|def| rust_spec_matches(&name, def));
-        let is_default = match (from_list, from_settings) {
-            (Some(true), _) | (_, Some(true)) => Some(true),
-            (Some(false), _) | (_, Some(false)) => Some(false),
-            (None, None) => None,
-        };
-        let matching_overrides: Vec<String> = settings
-            .overrides
-            .iter()
-            .filter(|(_, spec)| rust_spec_matches(&name, spec))
-            .map(|(dir, spec)| format!("{dir} ({spec})"))
-            .collect();
-
+        if !is_valid_version_name("rustup", &name) {
+            continue;
+        }
+        if !has_expected_executable("rustup", "rust", &name, "rustc", &path) {
+            continue;
+        }
+        let rustup_meta = build_rustup_meta(&name, &settings, list.as_ref(), env);
         out.push(RuntimeCopy {
             manager: "rustup".to_string(),
             runtime: "rust".to_string(),
@@ -548,69 +989,35 @@ async fn collect_rustup(ctx: &ScanCtx, out: &mut Vec<RuntimeCopy>) {
             root: path,
             aliases,
             primary_copy: true,
-            rustup: Some(RustupMeta {
-                is_default,
-                overrides: matching_overrides,
-                settings_unreadable: settings.unreadable,
-            }),
+            rustup: Some(rustup_meta),
         });
     }
 }
 
-/// Measure one copy: directory trees reuse `fs_trees` or `du_blocks_shared`,
-/// while single-file/symlink entries (standalone Bun/Bunx) read allocated
-/// blocks directly from `symlink_metadata`.
-pub(crate) async fn measure_copy(
-    ctx: &ScanCtx,
-    path: &Path,
-    fs_trees: &[Arc<DirTree>],
-) -> SharedSize {
-    let Ok(meta) = std::fs::symlink_metadata(path) else {
-        return SharedSize::default();
-    };
+/// Measure on-disk allocated bytes for one runtime copy. Returns `None` when
+/// measurement is incomplete (cancelled, unreadable, or dataless).
+pub(crate) async fn measure_copy(ctx: &ScanCtx, path: &Path) -> Option<u64> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
     if meta.file_type().is_dir() {
-        if let Some(sized) = size_from_trees(fs_trees, path, None, false) {
-            if sized.complete {
-                return SharedSize {
-                    bytes: sized.bytes,
-                    externally_linked: 0,
-                    complete: true,
-                };
-            }
-        }
         let root = path.to_path_buf();
         let token = ctx.token.clone();
-        return tokio::task::spawn_blocking(move || {
-            du_blocks_shared(&root, &|| token.is_cancelled())
-        })
-        .await
-        .unwrap_or_default();
+        let shared =
+            tokio::task::spawn_blocking(move || du_blocks_shared(&root, &|| token.is_cancelled()))
+                .await
+                .ok()?;
+        return shared.complete.then_some(shared.bytes);
     }
 
     // Single file or symlink (never follow symlinks, never materialize dataless).
     use std::os::unix::fs::MetadataExt;
-    let Ok(_guard) = crate::scan::walk::listing::MaterializationGuard::enter() else {
-        return SharedSize::default();
-    };
-    let Ok(meta) = std::fs::symlink_metadata(path) else {
-        return SharedSize::default();
-    };
+    let _guard = crate::scan::walk::listing::MaterializationGuard::enter().ok()?;
+    let meta = std::fs::symlink_metadata(path).ok()?;
     #[cfg(target_os = "macos")]
     {
         use std::os::macos::fs::MetadataExt as MacMetadataExt;
         if meta.st_flags() & 0x4000_0000 != 0 {
-            return SharedSize::default();
+            return None;
         }
     }
-    let bytes = meta.blocks().saturating_mul(512);
-    let externally_linked = if meta.file_type().is_file() && meta.nlink() > 1 {
-        bytes
-    } else {
-        0
-    };
-    SharedSize {
-        bytes,
-        externally_linked,
-        complete: true,
-    }
+    Some(meta.blocks().saturating_mul(512))
 }

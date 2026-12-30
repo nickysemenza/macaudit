@@ -484,4 +484,151 @@ mod tests {
             "missing dependency must emit no OrphanedAppData rows"
         );
     }
+
+    #[tokio::test]
+    async fn failed_apps_inventory_keeps_orphan_rows_review_only() {
+        use crate::config::{Config, Paths};
+        use crate::model::{FindingKind, RemedyCommand, Severity};
+        use crate::runner::MockCommandRunner;
+        use crate::scan::usage;
+        use crate::scan::walk::DirNode;
+        use std::time::Duration;
+        use tokio_util::sync::CancellationToken;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let orphan_dir = tmp.path().join("Library/Caches/com.example.unindexed");
+        std::fs::create_dir_all(&orphan_dir).unwrap();
+        std::fs::write(orphan_dir.join("data"), vec![1u8; 4096]).unwrap();
+
+        let root_node = DirNode {
+            name: tmp.path().to_string_lossy().into(),
+            alloc: 4096,
+            apparent: 4096,
+            files: 1,
+            dirs: 3,
+            children: vec![DirNode {
+                name: "Library".into(),
+                alloc: 4096,
+                apparent: 4096,
+                files: 1,
+                dirs: 2,
+                children: vec![DirNode {
+                    name: "Caches".into(),
+                    alloc: 4096,
+                    apparent: 4096,
+                    files: 1,
+                    dirs: 1,
+                    children: vec![DirNode {
+                        name: "com.example.unindexed".into(),
+                        alloc: 4096,
+                        apparent: 4096,
+                        files: 1,
+                        dirs: 0,
+                        ..DirNode::default()
+                    }]
+                    .into_boxed_slice(),
+                    ..DirNode::default()
+                }]
+                .into_boxed_slice(),
+                ..DirNode::default()
+            }]
+            .into_boxed_slice(),
+            ..DirNode::default()
+        };
+        let tree = testutil::tree_fixture(tmp.path(), &root_node);
+
+        let bus = ScanBus::new();
+        let tok = CancellationToken::new();
+        bus.begin(
+            1,
+            &[
+                (ScannerId::Fs, tok.clone()),
+                (ScannerId::Apps, tok.clone()),
+                (ScannerId::Brew, tok.clone()),
+                (ScannerId::Tools, tok.clone()),
+            ],
+        );
+        bus.observe(&ScanEvent::DirTree {
+            scanner: ScannerId::Fs,
+            gen: 1,
+            tree,
+        });
+        // Simulate AppsScanner returning Ok after system_profiler failure.
+        let app_err = Finding::new(
+            FindingKind::App,
+            "system_profiler-error",
+            "system_profiler failed",
+        )
+        .detail("boom")
+        .severity(Severity::Attention);
+        bus.observe(&ScanEvent::Finding {
+            scanner: ScannerId::Apps,
+            gen: 1,
+            finding: Box::new(app_err),
+        });
+        for dep in [
+            ScannerId::Fs,
+            ScannerId::Apps,
+            ScannerId::Brew,
+            ScannerId::Tools,
+        ] {
+            bus.observe(&ScanEvent::Finished {
+                scanner: dep,
+                gen: 1,
+                duration: Duration::from_millis(1),
+            });
+        }
+
+        let lsof_args = usage::lsof_args(usage::current_uid());
+        let lsof_refs: Vec<&str> = lsof_args.iter().map(String::as_str).collect();
+        let finder_q = usage::spotlight_query("com.apple.finder");
+        let app_q = usage::spotlight_query("com.example.unindexed");
+        let mock = MockCommandRunner::new()
+            .on("lsof", &lsof_refs, "p1\nf0\nn/dev/null\n")
+            .on(
+                "mdfind",
+                &[&finder_q],
+                "/System/Library/CoreServices/Finder.app\n",
+            )
+            .on("mdfind", &[&app_q], "");
+
+        let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+        let ctx = ScanCtx {
+            tx,
+            token: CancellationToken::new(),
+            gen: 1,
+            config: Arc::new(Config::default()),
+            paths: Arc::new(Paths::from_home(tmp.path())),
+            runner: Arc::new(mock),
+            current: ScannerId::AppStorage,
+            repo_tx: None,
+            repo_rx: None,
+            fs_discovery_only: false,
+        };
+
+        AppStorageScanner::new(bus).scan(ctx).await.unwrap();
+
+        let mut orphans = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            if let ScanEvent::Finding { finding, .. } = ev {
+                if finding.kind == FindingKind::OrphanedAppData {
+                    orphans.push(*finding);
+                }
+            }
+        }
+        let target = orphans
+            .iter()
+            .find(|f| f.meta_str("bundle_id") == Some("com.example.unindexed"))
+            .unwrap_or_else(|| panic!("expected com.example.unindexed orphan row in {orphans:?}"));
+        assert_eq!(target.severity, Severity::Info);
+        assert!(target
+            .remedies
+            .iter()
+            .all(|r| !matches!(r.command, RemedyCommand::Trash { .. })));
+        let reason = target.meta_str("review_reason").unwrap_or("");
+        assert!(
+            reason.contains("inventory") || reason.contains("system_profiler"),
+            "expected inventory error reason, got: {reason:?}"
+        );
+    }
 }

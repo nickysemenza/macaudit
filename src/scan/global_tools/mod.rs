@@ -441,6 +441,10 @@ fn remedies_for(a: &Assembled, config: &ToolsConfig) -> Vec<Remedy> {
         let native_present = t.removal.native.is_some();
         for path in &t.removal.launcher_only {
             let l = t.launchers.iter().find(|l| &l.path == path);
+            let dangling = l.is_some_and(|l| l.target_exists == Some(false));
+            if dangling && launchers::verify_dangling(path).is_err() {
+                continue;
+            }
             let mut r = Remedy::new(
                 format!("Remove launcher {} only", util::file_name(path)),
                 RemedyCommand::Trash { path: path.clone() },
@@ -449,7 +453,7 @@ fn remedies_for(a: &Assembled, config: &ToolsConfig) -> Vec<Remedy> {
             .guard(Guard::Launcher {
                 path: path.clone(),
                 expected_target: l.and_then(|l| l.target.clone()),
-                expect_dangling: l.map(|l| l.target_exists == Some(false)).unwrap_or(false),
+                expect_dangling: dangling,
                 owner_key: key.clone(),
             });
             // Launcher-only removal is the primary action only when the

@@ -1,6 +1,5 @@
 ---
 source: src/ui/render_tests.rs
-assertion_line: 133
 expression: "render(&mut app, 160, 44)"
 ---
 " 1  Health        8      │┌ Time Machine · 12 ─────────────────────────────────────────────────────────────────┐│ Detail                                        "
@@ -12,7 +11,7 @@ expression: "render(&mut app, 160, 44)"
 " 7  App space     9      ││!    Estimated back… 383.70 GiB complete                   /Users/dev               ││Path                /Volumes/Time Machine      "
 " 8  Daemons       7      ││▾  Exclusions  (3)                                                                  ││Size                418.26 GiB                 "
 " 9  Shell         9      ││     ~/dev              108 GiB Excluded                   ~/dev                    ││Severity            warning                    "
-" 0  Runtimes      7  1.2G││     ~/.cache            23 GiB Excluded                   ~/.cache                 ││Source                                         "
+" 0  Runtimes      7      ││     ~/.cache            23 GiB Excluded                   ~/.cache                 ││Source                                         "
 "    Docker        6  4.3G││     ~/Library/Cach…     20 GiB Excluded                   ~/Library/Caches         ││  tmutil destinationinfo -X; defaults export   "
 "    Ports         6      ││▾  Local snapshots …                                                                ││com.apple.TimeMachine                          "
 "    Git           7      ││     Purgeable space  67.62 GiB upper bound                                         ││                                               "

@@ -1,6 +1,5 @@
 ---
 source: src/ui/render_tests.rs
-assertion_line: 178
 expression: "render(&mut app, 160, 44)"
 ---
 " 1  Health        8      │┌ Projects · 7 ──────────────────────────────────────────────────────────────────────┐│ Detail                                        "
@@ -12,7 +11,7 @@ expression: "render(&mut app, 160, 44)"
 " 7  App space     9      ││   Baseline                                                                         ││                                               "
 " 8  Daemons       7      ││   Coverage                                                                         ││Details                                        "
 " 9  Shell         9      ││   Unattributed                                                                     ││Exclusive                                      "
-" 0  Runtimes      7  1.2G││                                                                                    ││  20 GiB — only this owner touches it          "
+" 0  Runtimes      7      ││                                                                                    ││  20 GiB — only this owner touches it          "
 "    Docker        6  4.3G││                                                                                    ││Shared                                         "
 "    Ports         6      ││                                                                                    ││  0 B — this owner's slice of paths more than  "
 "    Git           7      ││                                                                                    ││one owner touches                              "

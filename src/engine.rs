@@ -455,9 +455,6 @@ impl ScannerManager {
                 ScannerId::TimeMachine => Box::new(
                     crate::scan::time_machine::TimeMachineScanner::with_bus(self.bus.clone()),
                 ),
-                ScannerId::Runtimes => Box::new(crate::scan::runtimes::RuntimesScanner::with_bus(
-                    self.bus.clone(),
-                )),
                 _ => (registry::section(id).build)(),
             },
             Mode::Fake => Box::new(FakeScanner::for_section(id)),
@@ -474,7 +471,6 @@ impl ScannerManager {
                         | ScannerId::Projects
                         | ScannerId::AppStorage
                         | ScannerId::TimeMachine
-                        | ScannerId::Runtimes
                 )))
         .then(|| self.audit_slots.clone())
     }
@@ -1414,10 +1410,6 @@ pub fn finding_storage_bytes(finding: &Finding) -> Result<usize, InventoryError>
             }) => {
                 retained.path(path);
                 retained.path(expected_target);
-            }
-            Some(Guard::UnusedRuntime { root, command }) => {
-                retained.path(root);
-                retained.string(command);
             }
             None => {}
         }

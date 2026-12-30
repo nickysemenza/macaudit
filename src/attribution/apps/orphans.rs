@@ -35,6 +35,7 @@ use crate::attribution::model::{EntryKind, FootprintEntry, ResolveEnv};
 use crate::config::Paths;
 use crate::model::{Finding, FindingKind, Guard, Remedy, RemedyCommand, ScannerId, Severity};
 use crate::runner::CommandRunner;
+use crate::scan::apps::{is_app_bundle_name, read_bundle_id};
 use crate::scan::sizing;
 use crate::scan::usage;
 
@@ -49,9 +50,12 @@ pub const NAME_ONLY_REVIEW_MIN_BYTES: u64 = 50 * 1024 * 1024;
 const MAX_SPOTLIGHT_CONCURRENCY: usize = 6;
 
 const LAUNCHCTL_TIMEOUT: Duration = Duration::from_secs(5);
+const PS_TIMEOUT: Duration = Duration::from_secs(5);
+const SYSTEM_PROFILER_TIMEOUT: Duration = Duration::from_secs(15);
 
 const COVERAGE_SPOTLIGHT_OK: &str = "Checked against installed apps and Spotlight; an app on a disconnected drive would look the same.";
 const COVERAGE_SPOTLIGHT_UNAVAILABLE: &str = "Spotlight could not verify installed apps; an app outside standard directories or on a disconnected drive would look the same.";
+const COVERAGE_INVENTORY_UNAVAILABLE: &str = "Installed app inventory (system_profiler) failed or was empty; app ownership could not be verified.";
 
 /// Generic bundle-id components that must not be matched loosely against
 /// Homebrew formula/cask names.
@@ -100,6 +104,10 @@ pub struct InstalledContext {
     /// Installed launchd labels (from `ScannerId::Launchd` if present and from
     /// LaunchAgents/LaunchDaemons plists whose referenced binary exists).
     pub launchd_labels: HashSet<String>,
+    /// Set when `ScannerId::Apps` failed, returned malformed output, or
+    /// returned an empty application list. When `Some`, orphan candidates stay
+    /// review-only and never get a Trash remedy.
+    pub app_inventory_error: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -131,10 +139,29 @@ impl InstalledContext {
                 ctx.app_bundle_ids.insert(alias.to_ascii_lowercase());
             }
         }
-        for f in env.findings(ScannerId::Apps) {
+        let app_findings = env.findings(ScannerId::Apps);
+        let mut real_app_count = 0usize;
+        for f in app_findings {
+            if crate::scan::apps::is_inventory_error(f) {
+                if ctx.app_inventory_error.is_none() {
+                    let msg = if f.detail.is_empty() {
+                        f.title.clone()
+                    } else {
+                        format!("{}: {}", f.title, f.detail)
+                    };
+                    ctx.app_inventory_error = Some(msg);
+                }
+                continue;
+            }
+            if f.kind == FindingKind::App {
+                real_app_count += 1;
+            }
             if let Some(bid) = f.meta_str("bundle_id") {
                 ctx.app_bundle_ids.insert(bid.to_ascii_lowercase());
             }
+        }
+        if ctx.app_inventory_error.is_none() && real_app_count == 0 {
+            ctx.app_inventory_error = Some("system_profiler returned no applications".into());
         }
 
         for groups in entitlement_groups.values() {
@@ -803,6 +830,23 @@ async fn detect_with_system_library(
         return findings;
     }
 
+    // If the installed-app inventory itself failed, was malformed, or came back
+    // empty, keep every third-party orphan row review-only with the reason.
+    if let Some(inv_err) = &installed.app_inventory_error {
+        let reason = format!("installed app inventory unavailable ({inv_err})");
+        for cand in &third_party_raw {
+            findings.push(build_third_party_review(
+                cand,
+                root_last_changed(&cand.entry.path),
+                &reason,
+                COVERAGE_INVENTORY_UNAVAILABLE,
+                false,
+            ));
+        }
+        sort_findings(&mut findings);
+        return findings;
+    }
+
     // Stage 1b: Condition 5 checks (symlink, /Library, launchd, Homebrew cask
     // or formula). Merge live `launchctl list` labels once only when there are
     // third-party candidates.
@@ -1265,6 +1309,355 @@ fn sort_findings(findings: &mut [Finding]) {
             .then_with(|| b.size_bytes.cmp(&a.size_bytes))
             .then_with(|| a.path.cmp(&b.path))
     });
+}
+
+/// Fresh installed-app and running-process ownership snapshot captured at
+/// cleanup time so `Guard::IdlePath { bundle_id: Some(..), .. }` does not rely
+/// solely on Spotlight.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct FreshAppInventory {
+    /// `(lowercased_bundle_id, bundle_path, verb)` where `verb` is
+    /// `"installed at"` or `"running from"`.
+    installed: Vec<(String, PathBuf, &'static str)>,
+    launchd_labels: HashSet<String>,
+}
+
+impl FreshAppInventory {
+    /// Capture a fresh installed-app listing directly from standard application
+    /// folders (including Setapp and nested helper `.app` bundles), running
+    /// processes (`ps`, `lsof`, `launchctl`), and a bounded, fail-closed
+    /// `system_profiler` run.
+    pub(crate) async fn capture(
+        paths: &Paths,
+        runner: &dyn CommandRunner,
+        in_use: Option<&usage::InUse>,
+        token: &CancellationToken,
+    ) -> Result<Self, String> {
+        // 1. Direct disk scan of standard application folders + nested helpers
+        //    and LaunchAgents/LaunchDaemons plists.
+        let home = paths.home.clone();
+        let disk_roots = vec![
+            PathBuf::from("/System/Applications"),
+            PathBuf::from("/Applications"),
+            PathBuf::from("/Applications/Setapp"),
+            home.join("Applications"),
+            home.join("Applications/Setapp"),
+        ];
+        let in_use_paths: Vec<PathBuf> = in_use
+            .map(|u| u.iter_paths().map(Path::to_path_buf).collect())
+            .unwrap_or_default();
+
+        let (mut installed, mut seen_bundles, mut launchd_labels) =
+            tokio::task::spawn_blocking(move || -> Result<_, String> {
+                let _materialization = crate::scan::walk::listing::MaterializationGuard::enter()
+                    .map_err(|e| {
+                        format!("could not disable cloud materialization for app scan: {e}")
+                    })?;
+                let mut seen_bundles: HashSet<PathBuf> = HashSet::new();
+                let mut installed: Vec<(String, PathBuf, &'static str)> = Vec::new();
+                scan_app_roots(&disk_roots, &mut seen_bundles, &mut installed)?;
+
+                // Check any `.app/` paths already held open by running processes.
+                let mut seen_running: HashSet<PathBuf> = HashSet::new();
+                for p in &in_use_paths {
+                    record_app_bundles_in_path(
+                        p,
+                        "running from",
+                        &mut seen_running,
+                        &mut installed,
+                    )?;
+                }
+
+                let mut launchd_labels = HashSet::new();
+                for dir in [
+                    home.join("Library/LaunchAgents"),
+                    PathBuf::from("/Library/LaunchAgents"),
+                    PathBuf::from("/Library/LaunchDaemons"),
+                ] {
+                    collect_launchd_dir(&dir, &mut launchd_labels);
+                }
+                Ok((installed, seen_bundles, launchd_labels))
+            })
+            .await
+            .map_err(|e| format!("could not inspect installed application folders: {e}"))??;
+
+        // 2. Running processes via `ps -axo comm=` (bounded, fail closed).
+        let ps_out = tokio::time::timeout(PS_TIMEOUT, runner.run("ps", &["-axo", "comm="], token))
+            .await
+            .map_err(|_| "ps timed out while checking running apps".to_string())?
+            .map_err(|e| format!("could not check running processes: {e:#}"))?;
+        if !ps_out.success() {
+            return Err(format!(
+                "could not check running processes: ps exited with status {}",
+                ps_out.status
+            ));
+        }
+        let ps_text = ps_out.stdout_str();
+        let ps_lines: Vec<PathBuf> = ps_text
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .map(PathBuf::from)
+            .collect();
+        if ps_lines.is_empty() {
+            return Err("ps returned no running processes".into());
+        }
+
+        // 3. Loaded launchd labels (bounded, fail closed).
+        let lc_out =
+            tokio::time::timeout(LAUNCHCTL_TIMEOUT, runner.run("launchctl", &["list"], token))
+                .await
+                .map_err(|_| "launchctl list timed out".to_string())?
+                .map_err(|e| format!("could not check launchd items: {e:#}"))?;
+        if !lc_out.success() {
+            return Err(format!(
+                "could not check launchd items: launchctl exited with status {}",
+                lc_out.status
+            ));
+        }
+        parse_launchctl_list(&lc_out.stdout_str(), &mut launchd_labels);
+
+        // 4. Fresh `system_profiler SPApplicationsDataType -json` (bounded, fail closed).
+        let sp_out = tokio::time::timeout(
+            SYSTEM_PROFILER_TIMEOUT,
+            runner.run(
+                "system_profiler",
+                &["SPApplicationsDataType", "-json"],
+                token,
+            ),
+        )
+        .await
+        .map_err(|_| "system_profiler timed out while refreshing installed apps".to_string())?
+        .map_err(|e| format!("could not refresh installed app inventory: {e:#}"))?;
+        if !sp_out.success() {
+            return Err(format!(
+                "could not refresh installed app inventory: system_profiler exited with status {}",
+                sp_out.status
+            ));
+        }
+        let sp_paths = crate::scan::apps::parse_sp_applications(&sp_out.stdout_str())?;
+
+        // Read Info.plist for any running-process `.app` or system_profiler app
+        // not already read during the disk scan.
+        let extra = tokio::task::spawn_blocking(move || {
+            let _materialization = crate::scan::walk::listing::MaterializationGuard::enter().ok();
+            let mut extra_installed: Vec<(String, PathBuf, &'static str)> = Vec::new();
+            let mut seen_running: HashSet<PathBuf> = HashSet::new();
+            for p in &ps_lines {
+                record_app_bundles_in_path(
+                    p,
+                    "running from",
+                    &mut seen_running,
+                    &mut extra_installed,
+                )?;
+            }
+            for app_path in sp_paths {
+                if seen_bundles.insert(app_path.clone()) {
+                    if let Some(bid) = read_bundle_id(&app_path)? {
+                        extra_installed.push((bid.to_ascii_lowercase(), app_path, "installed at"));
+                    }
+                }
+            }
+            Ok::<_, String>(extra_installed)
+        })
+        .await
+        .map_err(|e| format!("could not read app bundle metadata: {e}"))??;
+
+        installed.extend(extra);
+
+        Ok(Self {
+            installed,
+            launchd_labels,
+        })
+    }
+
+    /// Return `Err(reason)` if any installed app, nested helper, running
+    /// process, or active launchd item owns `bundle_id` (or shares its vendor
+    /// prefix for Group Container paths).
+    pub(crate) fn verify_uninstalled(&self, path: &Path, bundle_id: &str) -> Result<(), String> {
+        let cand = bundle_id.to_ascii_lowercase();
+        let raw_name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let in_group_containers = path
+            .components()
+            .any(|c| c.as_os_str() == "Group Containers");
+        let is_group = in_group_containers
+            || matches!(
+                classify_name(
+                    &raw_name,
+                    if in_group_containers {
+                        EntryKind::GroupContainer
+                    } else {
+                        EntryKind::AppSupport
+                    }
+                ),
+                NameKind::ThirdParty(ExtractedId { is_group: true, .. })
+            );
+        let cand_vendor = is_group.then(|| vendor_prefix(&cand)).flatten();
+
+        for (installed_id, app_path, verb) in &self.installed {
+            if is_dotted_prefix_either(&cand, installed_id) {
+                return Err(format!("{installed_id} is {verb} {}", app_path.display()));
+            }
+            if let Some(ref vendor) = cand_vendor {
+                if vendor_prefix(installed_id).as_deref() == Some(vendor.as_str()) {
+                    return Err(format!(
+                        "vendor app {installed_id} is {verb} {}",
+                        app_path.display()
+                    ));
+                }
+            }
+        }
+        if let Some(label) = matching_launchd_label(&self.launchd_labels, &raw_name, bundle_id) {
+            return Err(format!("matches active launchd item `{label}`"));
+        }
+        Ok(())
+    }
+}
+
+fn parse_launchctl_list(stdout: &str, out: &mut HashSet<String>) {
+    for line in stdout.lines() {
+        if line.starts_with("PID") {
+            continue;
+        }
+        let mut parts = line.split('\t');
+        let _pid = parts.next();
+        let _status = parts.next();
+        let Some(label) = parts.next().map(str::trim).filter(|l| !l.is_empty()) else {
+            continue;
+        };
+        let lower = label.to_ascii_lowercase();
+        out.insert(lower.clone());
+        if let Some(rest) = lower.strip_prefix("application.") {
+            let trimmed = strip_trailing_numeric_components(rest);
+            if !trimmed.is_empty() {
+                out.insert(trimmed.to_string());
+            }
+        }
+        if let Some(stripped) = strip_team_or_group_once(label, false) {
+            out.insert(stripped.to_ascii_lowercase());
+        }
+    }
+}
+
+/// Extract every `.app` bundle ancestor along `path` (both outer app and any
+/// nested helper `.app`), reading `CFBundleIdentifier` from each.
+fn record_app_bundles_in_path(
+    path: &Path,
+    verb: &'static str,
+    seen: &mut HashSet<PathBuf>,
+    out: &mut Vec<(String, PathBuf, &'static str)>,
+) -> Result<(), String> {
+    let mut cur = PathBuf::new();
+    for comp in path.components() {
+        cur.push(comp.as_os_str());
+        if is_app_bundle_name(&cur) && seen.insert(cur.clone()) {
+            if let Some(bid) = read_bundle_id(&cur)? {
+                out.push((bid.to_ascii_lowercase(), cur.clone(), verb));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn scan_app_roots(
+    roots: &[PathBuf],
+    seen_bundles: &mut HashSet<PathBuf>,
+    out: &mut Vec<(String, PathBuf, &'static str)>,
+) -> Result<(), String> {
+    let mut seen_dirs: HashSet<PathBuf> = HashSet::new();
+    for root in roots {
+        let canon = std::fs::canonicalize(root).unwrap_or_else(|_| root.clone());
+        if !seen_dirs.insert(canon) {
+            continue;
+        }
+        scan_app_dir(root, 0, seen_bundles, out)?;
+    }
+    Ok(())
+}
+
+/// Vendor folders nest apps (`Vendor/Suite/Tool.app`). Spotlight and
+/// `system_profiler` cover anything deeper.
+const MAX_APP_FOLDER_DEPTH: usize = 4;
+
+fn scan_app_dir(
+    dir: &Path,
+    depth: usize,
+    seen_bundles: &mut HashSet<PathBuf>,
+    out: &mut Vec<(String, PathBuf, &'static str)>,
+) -> Result<(), String> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(rd) => rd,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => {
+            return Err(format!(
+                "cannot read application directory {}: {e}",
+                dir.display()
+            ));
+        }
+    };
+    for entry in entries {
+        let entry = entry.map_err(|e| {
+            format!(
+                "cannot read entry in application directory {}: {e}",
+                dir.display()
+            )
+        })?;
+        let path = entry.path();
+        let is_app = is_app_bundle_name(&path);
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if is_app {
+            // Follow symlinks for app bundles (e.g. Setapp or Homebrew links).
+            if path.is_dir() && seen_bundles.insert(path.clone()) {
+                if let Some(bid) = read_bundle_id(&path)? {
+                    out.push((bid.to_ascii_lowercase(), path.clone(), "installed at"));
+                }
+                scan_nested_helpers(&path.join("Contents"), 0, seen_bundles, out)?;
+            }
+        } else if depth < MAX_APP_FOLDER_DEPTH && meta.is_dir() {
+            scan_app_dir(&path, depth + 1, seen_bundles, out)?;
+        }
+    }
+    Ok(())
+}
+
+/// Scan `<App>.app/Contents` up to depth 4 for nested helper `.app` bundles
+/// without following symlinks.
+fn scan_nested_helpers(
+    dir: &Path,
+    depth: usize,
+    seen_bundles: &mut HashSet<PathBuf>,
+    out: &mut Vec<(String, PathBuf, &'static str)>,
+) -> Result<(), String> {
+    if depth > 4 {
+        return Ok(());
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Ok(());
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.is_dir() || meta.file_type().is_symlink() {
+            continue;
+        }
+        if is_app_bundle_name(&path) {
+            if seen_bundles.insert(path.clone()) {
+                if let Some(bid) = read_bundle_id(&path)? {
+                    out.push((bid.to_ascii_lowercase(), path, "installed at"));
+                }
+            }
+        } else {
+            scan_nested_helpers(&path, depth + 1, seen_bundles, out)?;
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -2086,6 +2479,95 @@ mod tests {
                 "com.vendor.app.helper".to_string(),
                 "com.vendor.app".to_string(),
             ]
+        );
+    }
+
+    #[tokio::test]
+    async fn invalid_app_inventory_keeps_old_orphan_review_only_with_reason() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = Paths::from_home(tmp.path());
+        let dir = tmp.path().join("Library/Caches/com.example.oldapp");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("data"), vec![1u8; 4096]).unwrap();
+
+        let installed = InstalledContext {
+            app_inventory_error: Some("system_profiler failed: boom".into()),
+            ..InstalledContext::default()
+        };
+        let mock = lsof_ok(
+            spotlight_empty(spotlight_ok(MockCommandRunner::new()), "com.example.oldapp"),
+            "",
+        );
+        let findings = detect(
+            &[unattr_entry(
+                dir.clone(),
+                "com.example.oldapp",
+                EntryKind::Cache,
+                4096,
+            )],
+            &installed,
+            &paths,
+            Arc::new(mock),
+            &CancellationToken::new(),
+            Duration::ZERO,
+        )
+        .await;
+
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].severity, Severity::Info);
+        assert!(!has_trash(&findings[0]));
+        assert!(has_reveal(&findings[0]));
+        let reason = findings[0].meta_str("review_reason").unwrap();
+        assert!(reason.contains("system_profiler failed"), "{reason}");
+    }
+
+    #[test]
+    fn installed_apps_are_found_in_any_case_and_depth_or_reported_unreadable() {
+        let tmp = tempfile::tempdir().unwrap();
+        let app = |at: &str, id: &str| {
+            let contents = tmp.path().join(at).join("Contents");
+            std::fs::create_dir_all(&contents).unwrap();
+            let mut info = plist::Dictionary::new();
+            info.insert("CFBundleIdentifier".into(), id.into());
+            plist::Value::Dictionary(info)
+                .to_file_binary(contents.join("Info.plist"))
+                .unwrap();
+            contents.join("Info.plist")
+        };
+        app("Vendor/Suite/Deep.app", "com.example.deep");
+        let upper = app("Upper.APP", "com.example.upper");
+        let scan = || {
+            let mut found = Vec::new();
+            scan_app_roots(&[tmp.path().into()], &mut HashSet::new(), &mut found).map(|()| {
+                let mut ids: Vec<String> = found.into_iter().map(|(id, _, _)| id).collect();
+                ids.sort();
+                ids
+            })
+        };
+        assert_eq!(scan().unwrap(), ["com.example.deep", "com.example.upper"]);
+        std::fs::write(upper, "garbage").unwrap();
+        assert!(scan().unwrap_err().contains("Upper.APP"));
+    }
+
+    /// Reads the real machine: cleanup must not be refused everywhere because
+    /// of one odd app.
+    #[tokio::test]
+    #[ignore = "reads this Mac's installed apps"]
+    async fn real_app_inventory_can_be_captured() {
+        let paths = Paths::from_home(std::env::var("HOME").unwrap());
+        let started = std::time::Instant::now();
+        let inventory = FreshAppInventory::capture(
+            &paths,
+            &crate::runner::RealCommandRunner,
+            None,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        eprintln!(
+            "{} apps, {:?}",
+            inventory.installed.len(),
+            started.elapsed()
         );
     }
 }

@@ -25,8 +25,9 @@ fn manager(f: &Finding, _: &CellCtx) -> CellText {
 }
 
 fn default(f: &Finding, _: &CellCtx) -> CellText {
-    let active =
-        meta_bool(f, "is_default").unwrap_or(false) || !f.meta_strs("picked_by").is_empty();
+    let active = meta_bool(f, "is_default").unwrap_or(false)
+        || meta_bool(f, "is_active").unwrap_or(false)
+        || !f.meta_strs("picked_by").is_empty();
     check(active)
 }
 
@@ -48,10 +49,13 @@ fn detail(f: &Finding, m: &mut MetaView<'_>, _ctx: &DetailCtx) -> Vec<Field> {
     out.extend(kv_str(m, "formula", "Formula"));
     out.extend(kv_list(m, "aliases", "Aliases"));
     out.extend(kv_list(m, "picked_by", "Picked by"));
+    out.extend(kv_list(m, "shim_shells", "May pick it through a shim"));
     out.extend(kv_list(m, "pinned_by", "Pinned by"));
+    out.extend(kv_list(m, "used_by", "Used by"));
+    out.extend(kv_list(m, "unchecked", "Not checked"));
     out.extend(kv_list(m, "overridden_by", "Overrides"));
     out.extend(kv_bool(m, "is_default", "Default toolchain"));
-    out.extend(kv_str(m, "kept_because", "Kept because"));
+    out.extend(kv_bool(m, "is_active", "Active toolchain"));
     out.extend(kv_list(m, "managers", "Managers present"));
     if let Some(copies) = f.meta.get("copies").and_then(|v| v.as_array()) {
         m.skip("copies");
@@ -61,15 +65,19 @@ fn detail(f: &Finding, m: &mut MetaView<'_>, _ctx: &DetailCtx) -> Vec<Field> {
             for copy in copies {
                 let mgr = copy.get("manager").and_then(|v| v.as_str()).unwrap_or("?");
                 let ver = copy.get("version").and_then(|v| v.as_str()).unwrap_or("?");
-                let picked: Vec<&str> = copy
-                    .get("picked_by")
-                    .and_then(|v| v.as_array())
-                    .map(|a| a.iter().filter_map(|x| x.as_str()).collect())
-                    .unwrap_or_default();
-                let picked_str = if picked.is_empty() {
-                    "not picked".to_string()
-                } else {
+                let shells = |key: &str| -> Vec<&str> {
+                    copy.get(key)
+                        .and_then(|v| v.as_array())
+                        .map(|a| a.iter().filter_map(|x| x.as_str()).collect())
+                        .unwrap_or_default()
+                };
+                let (picked, shim) = (shells("picked_by"), shells("shim_shells"));
+                let picked_str = if !picked.is_empty() {
                     format!("picked by {}", picked.join(", "))
+                } else if !shim.is_empty() {
+                    format!("{} may pick it through a shim", shim.join(", "))
+                } else {
+                    "not picked".to_string()
                 };
                 out.push(kv(format!("{mgr} {ver}"), picked_str));
             }

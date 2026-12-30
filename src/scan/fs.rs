@@ -389,6 +389,10 @@ impl Visitor for FsVisitor {
             }
             return DirAction::Descend(flags | IN_PACKAGE | Flags::NOT_LOOSE | Flags::NO_TOP);
         }
+        // Installed commands, npm itself included, not a project's build output.
+        if is_global_packages(name, parent, siblings, &self.home) {
+            return DirAction::Descend(flags | IN_PACKAGE);
+        }
         if is_artifact(name, &path, siblings, &self.config) {
             if self.discovery_only {
                 return DirAction::Skip;
@@ -1239,6 +1243,14 @@ fn large_package_finding(path: &Path, label: &str, size: Option<u64>) -> Finding
     finding
 }
 
+/// Is this the `node_modules` holding a Node copy's global packages
+/// (`<prefix>/lib/node_modules`, npm and corepack included) or Bun's?
+fn is_global_packages(name: &str, parent: &Path, siblings: &[Entry], home: &Path) -> bool {
+    name == "node_modules"
+        && (parent == home.join(".bun/install/global")
+            || (parent.ends_with("lib") && !has_sibling(siblings, "package.json")))
+}
+
 /// Is `name` (a directory) a recognized build artifact, given its marker?
 /// `siblings` is the parent's listing, so marker files next to the candidate
 /// cost no syscall; only the probes *inside* `target`/`.venv` still touch
@@ -1578,7 +1590,7 @@ const FIXED_TARGETS: &[FixedTarget] = &[
     FixedTarget {
         // Trashing this wholesale would delete the ACTIVE toolchain and break
         // the user's Rust install. The Runtimes section lists toolchains
-        // individually with `rustup toolchain uninstall` as the safe path.
+        // for review.
         rel: "~/.rustup/toolchains",
         kind: FindingKind::CacheDir,
         per_subdir: false,
@@ -2249,6 +2261,33 @@ mod tests {
                 .any(|f| f.path.as_deref() == Some(proj.join("node_modules").as_path())),
             "expected node_modules finding, got {findings:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn global_node_packages_are_not_build_artifacts() {
+        let home = tempfile::tempdir().unwrap();
+        let npm = home
+            .path()
+            .join(".nvm/versions/node/v20.11.0/lib/node_modules/npm");
+        let corepack = npm.with_file_name("corepack");
+        let bun = home.path().join(".bun/install/global");
+        let project = home.path().join("code/app/lib");
+        for dir in [&npm, &bun, &project] {
+            fs::create_dir_all(dir.join("node_modules/dep")).unwrap();
+            fs::write(dir.join("package.json"), "{}").unwrap();
+        }
+        fs::create_dir_all(corepack.join("dist")).unwrap();
+        fs::write(corepack.join("package.json"), "{}").unwrap();
+
+        let (ctx, rx, _) = ctx_for(home.path(), false, false, vec![]);
+        FsScanner.scan(ctx).await.unwrap();
+
+        let found: BTreeSet<PathBuf> = drain(rx)
+            .into_iter()
+            .filter(|f| f.meta_str("artifact").is_some())
+            .filter_map(|f| f.path)
+            .collect();
+        assert_eq!(found, BTreeSet::from([project.join("node_modules")]));
     }
 
     #[tokio::test]

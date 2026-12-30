@@ -1,66 +1,227 @@
-//! Project version-pin discovery (reusing `global_tools::projects`) and
-//! fail-closed version/channel matching.
+//! Project version-pin discovery and manager default reading.
 //!
-//! If a pin is partial (`22`, `lts/*`, `^20`, `latest`) or an installed copy's
-//! version is unknown, any pin we cannot *prove* does not match is treated as
-//! pinned.
+//! Every supported project version file lives in one table (`PIN_SOURCES`).
+//! Project reads run on a blocking thread guarded by `MaterializationGuard` so
+//! macOS never downloads evicted iCloud files while scanning. Read or parse
+//! issues are tracked briefly so rows can report what could not be checked.
 
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use crate::inventory::DirectoryRef;
-use crate::scan::global_tools::projects::{self, ProjectIndex, ProjectRef, SKIP_DIRS};
-use crate::scan::walk::DirTree;
+use crate::config::Paths;
+use crate::scan::global_tools::projects::SKIP_DIRS;
+use crate::scan::global_tools::util;
+use crate::scan::walk::listing::MaterializationGuard;
 use crate::scan::ScanCtx;
 
-/// Discovered project pins for this scan.
+use super::discover::{normalize_runtime, ManagerEnv};
+
+/// Document bundles macOS stores as directories; skip them during project walks.
+const DOCUMENT_PACKAGES: &[&str] = &[
+    "rtfd",
+    "pages",
+    "numbers",
+    "key",
+    "graffle",
+    "sketch",
+    "logicx",
+    "band",
+    "scriv",
+    "photoslibrary",
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AffectedRuntimes {
+    All,
+    Only(&'static [&'static str]),
+}
+
+type PinReader =
+    fn(source: &PinSource, project: &Path, path: &Path, out: &mut Vec<Pin>, errors: &mut PinErrors);
+
+/// One row in the single source-of-truth table of project version files.
+pub(crate) struct PinSource {
+    /// Exact filename at the project root (matched ASCII case-insensitively).
+    pub filename: &'static str,
+    /// Runtimes this file can pin.
+    pub affects: AffectedRuntimes,
+    read: PinReader,
+}
+
+const PACKAGE_JSON_RUNTIMES: &[&str] = &["node", "bun", "npm", "pnpm", "yarn", "deno"];
+
+/// Single source of truth for project runtime version files.
+pub(crate) const PIN_SOURCES: &[PinSource] = &[
+    PinSource {
+        filename: ".nvmrc",
+        affects: AffectedRuntimes::Only(&["node"]),
+        read: read_version_file,
+    },
+    PinSource {
+        filename: ".node-version",
+        affects: AffectedRuntimes::Only(&["node"]),
+        read: read_version_file,
+    },
+    PinSource {
+        filename: ".python-version",
+        affects: AffectedRuntimes::Only(&["python"]),
+        read: read_version_file,
+    },
+    PinSource {
+        filename: ".ruby-version",
+        affects: AffectedRuntimes::Only(&["ruby"]),
+        read: read_version_file,
+    },
+    PinSource {
+        filename: ".bun-version",
+        affects: AffectedRuntimes::Only(&["bun"]),
+        read: read_version_file,
+    },
+    PinSource {
+        filename: ".go-version",
+        affects: AffectedRuntimes::Only(&["go"]),
+        read: read_version_file,
+    },
+    PinSource {
+        filename: ".java-version",
+        affects: AffectedRuntimes::Only(&["java"]),
+        read: read_version_file,
+    },
+    PinSource {
+        filename: ".tool-versions",
+        affects: AffectedRuntimes::All,
+        read: read_tool_versions,
+    },
+    PinSource {
+        filename: "mise.toml",
+        affects: AffectedRuntimes::All,
+        read: read_mise_toml,
+    },
+    PinSource {
+        filename: ".mise.toml",
+        affects: AffectedRuntimes::All,
+        read: read_mise_toml,
+    },
+    PinSource {
+        filename: "mise.local.toml",
+        affects: AffectedRuntimes::All,
+        read: read_mise_toml,
+    },
+    PinSource {
+        filename: "rust-toolchain",
+        affects: AffectedRuntimes::Only(&["rust"]),
+        read: read_rust_toolchain,
+    },
+    PinSource {
+        filename: "rust-toolchain.toml",
+        affects: AffectedRuntimes::Only(&["rust"]),
+        read: read_rust_toolchain_toml,
+    },
+    PinSource {
+        filename: "package.json",
+        affects: AffectedRuntimes::Only(PACKAGE_JSON_RUNTIMES),
+        read: read_package_json,
+    },
+];
+
+#[derive(Default, Debug)]
+struct PinErrors {
+    guard_failed: bool,
+    timed_out: bool,
+    unreadable_dirs: usize,
+    all_runtime_files: usize,
+    per_runtime_files: BTreeMap<String, usize>,
+}
+
+impl PinErrors {
+    fn record_file(&mut self, affects: AffectedRuntimes) {
+        match affects {
+            AffectedRuntimes::All => self.all_runtime_files += 1,
+            AffectedRuntimes::Only(rts) => {
+                for rt in rts {
+                    *self.per_runtime_files.entry((*rt).to_string()).or_default() += 1;
+                }
+            }
+        }
+    }
+
+    fn record_runtime(&mut self, runtime: &str) {
+        *self
+            .per_runtime_files
+            .entry(runtime.to_string())
+            .or_default() += 1;
+    }
+
+    fn summary_for(&self, runtime: &str) -> Option<String> {
+        let mut parts = Vec::new();
+        if self.guard_failed {
+            parts.push("project pin check skipped (could not guard cloud files)".to_string());
+            return Some(parts.join("; "));
+        }
+        if self.timed_out {
+            parts.push("project pin check timed out".to_string());
+        }
+        if self.unreadable_dirs > 0 {
+            parts.push(if self.unreadable_dirs == 1 {
+                "1 project folder could not be read".to_string()
+            } else {
+                format!("{} project folders could not be read", self.unreadable_dirs)
+            });
+        }
+        let file_errs =
+            self.all_runtime_files + self.per_runtime_files.get(runtime).copied().unwrap_or(0);
+        if file_errs > 0 {
+            parts.push(if file_errs == 1 {
+                "1 pin file could not be read".to_string()
+            } else {
+                format!("{file_errs} pin files could not be read")
+            });
+        }
+        (!parts.is_empty()).then(|| parts.join("; "))
+    }
+}
+
 #[derive(Default, Debug)]
 pub(crate) struct RuntimePins {
-    index: ProjectIndex,
-    /// Additional pins read from discovered project dirs that `projects.rs`
-    /// does not index (`.nvmrc`, TOML-format `rust-toolchain`, non-string
-    /// `mise.toml` tool specs).
-    extra: Vec<ExtraPin>,
+    pins: Vec<Pin>,
+    errors: PinErrors,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-struct ExtraPin {
+struct Pin {
     project: PathBuf,
-    source: PathBuf,
     runtime: String,
-    declared_version: Option<String>,
+    spec: String,
+    /// Managers this default belongs to; `None` for a project pin.
+    default_of: Option<&'static [&'static str]>,
 }
 
-/// A pin that matched (or could not be proven not to match) a runtime copy.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct MatchedPin {
     pub project: PathBuf,
-    pub source: PathBuf,
-    pub spec: Option<String>,
+    pub spec: String,
+    pub is_default: bool,
 }
 
 impl MatchedPin {
     pub(crate) fn label(&self) -> String {
+        if self.is_default {
+            return format!("manager default ({})", self.spec);
+        }
         let proj = self
             .project
             .file_name()
             .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_else(|| self.project.display().to_string());
-        match &self.spec {
-            Some(s) => format!("{proj} ({s})"),
-            None => proj,
-        }
+        format!("{proj} ({})", self.spec)
     }
 }
 
-/// Discover project version pins without starting a second full-disk walk:
-/// when `fs_trees` already covers a configured project root, sweep its
-/// in-memory `DirTree` and pass the candidate directories to
-/// `projects::index_candidate_dirs`. Otherwise fall back to `projects`'s
-/// bounded `index_roots`.
-pub(crate) async fn discover_project_pins(ctx: &ScanCtx, fs_trees: &[Arc<DirTree>]) -> RuntimePins {
+/// Discover project version pins and manager defaults on a blocking thread
+/// protected by `MaterializationGuard`.
+pub(crate) async fn discover_project_pins(ctx: &ScanCtx, env: &ManagerEnv) -> RuntimePins {
     let roots: Vec<PathBuf> = if !ctx.config.tools.project_roots.is_empty() {
         ctx.config
             .tools
@@ -71,321 +232,647 @@ pub(crate) async fn discover_project_pins(ctx: &ScanCtx, fs_trees: &[Arc<DirTree
     } else {
         ctx.paths.default_roots()
     };
-    let home = ctx.paths.home.clone();
+    let paths = ctx.paths.clone();
+    let env = env.clone();
     let max_depth = ctx.config.tools.project_max_depth;
     let budget = Duration::from_secs(ctx.config.tools.project_time_budget_secs);
-    let trees: Vec<Arc<DirTree>> = fs_trees.to_vec();
+    let token = ctx.token.clone();
 
     tokio::task::spawn_blocking(move || {
-        let mut pins = build_pins(&roots, max_depth, budget, &trees);
-        collect_manager_defaults(&home, &mut pins.extra);
+        let mut pins = RuntimePins::default();
+        let Ok(_materialization) = MaterializationGuard::enter() else {
+            pins.errors.guard_failed = true;
+            return pins;
+        };
+
+        let started = Instant::now();
+        let dirs =
+            walk_candidate_dirs(&roots, max_depth, budget, started, &token, &mut pins.errors);
+        for dir in &dirs {
+            if token.is_cancelled() {
+                break;
+            }
+            if budget.is_zero() || started.elapsed() > budget {
+                pins.errors.timed_out = true;
+                break;
+            }
+            collect_project_pins(dir, &mut pins.pins, &mut pins.errors);
+        }
+        if !token.is_cancelled() {
+            collect_manager_defaults(&paths, &env, &mut pins.pins, &mut pins.errors);
+        }
+        pins.pins.sort();
+        pins.pins.dedup();
         pins
     })
     .await
-    .unwrap_or_default()
+    .unwrap_or_else(|_| {
+        let mut pins = RuntimePins::default();
+        pins.errors.guard_failed = true;
+        pins
+    })
 }
 
-fn build_pins(
+fn is_skipped_dir(name: &str) -> bool {
+    if name.starts_with('.') || SKIP_DIRS.contains(&name) {
+        return true;
+    }
+    Path::new(name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| {
+            DOCUMENT_PACKAGES
+                .iter()
+                .any(|d| ext.eq_ignore_ascii_case(d))
+        })
+}
+
+fn walk_candidate_dirs(
     roots: &[PathBuf],
     max_depth: usize,
     budget: Duration,
-    fs_trees: &[Arc<DirTree>],
-) -> RuntimePins {
-    let mut tree_candidates: Vec<PathBuf> = Vec::new();
-    let mut fallback_roots: Vec<PathBuf> = Vec::new();
-
-    for root in roots {
-        if let Some(dirs) = sweep_tree_dirs(fs_trees, root, max_depth) {
-            tree_candidates.extend(dirs);
-        } else {
-            fallback_roots.push(root.clone());
+    started: Instant,
+    token: &tokio_util::sync::CancellationToken,
+    errors: &mut PinErrors,
+) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut stack: Vec<(PathBuf, usize)> = roots
+        .iter()
+        .filter(|r| r.is_dir())
+        .map(|r| (r.clone(), 0))
+        .collect();
+    while let Some((dir, depth)) = stack.pop() {
+        if token.is_cancelled() {
+            break;
         }
-    }
-
-    let mut indexes = Vec::new();
-    if !tree_candidates.is_empty() {
-        indexes.push(projects::index_candidate_dirs(tree_candidates, budget));
-    }
-    if !fallback_roots.is_empty() {
-        indexes.push(projects::index_roots(&fallback_roots, max_depth, budget));
-    }
-
-    // Merge into one ProjectIndex if needed; typically only one path runs.
-    let index = match indexes.len() {
-        0 => ProjectIndex::default(),
-        1 => indexes.into_iter().next().unwrap(),
-        _ => {
-            // Multiple roots split across tree + fallback: combine candidate
-            // project dirs through `index_candidate_dirs`.
-            let dirs: BTreeSet<PathBuf> = indexes
-                .iter()
-                .flat_map(ProjectIndex::project_dirs)
-                .collect();
-            projects::index_candidate_dirs(dirs, budget)
+        if budget.is_zero() || started.elapsed() > budget {
+            errors.timed_out = true;
+            break;
         }
-    };
-
-    let mut extra = Vec::new();
-    for dir in index.project_dirs() {
-        collect_extra_pins(&dir, &mut extra);
-    }
-    extra.sort();
-    extra.dedup();
-
-    RuntimePins { index, extra }
-}
-
-/// Collect non-hidden, non-`SKIP_DIRS` directories under `root` up to
-/// `max_depth` from an already-completed `DirTree`, avoiding disk traversal.
-fn sweep_tree_dirs(trees: &[Arc<DirTree>], root: &Path, max_depth: usize) -> Option<Vec<PathBuf>> {
-    let canonical_root = std::fs::canonicalize(root).ok();
-    for tree in trees {
-        if tree.was_cut_short() {
+        out.push(dir.clone());
+        if depth >= max_depth {
             continue;
         }
-        let start = find_node(tree, root)
-            .or_else(|| canonical_root.as_deref().and_then(|c| find_node(tree, c)));
-        let Some((base_path, start_node)) = start else {
-            continue;
-        };
-        let mut out = Vec::new();
-        let mut stack: Vec<(PathBuf, DirectoryRef<'_>, usize)> = vec![(base_path, start_node, 0)];
-        while let Some((path, node, depth)) = stack.pop() {
-            out.push(path.clone());
-            if depth >= max_depth {
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(rd) => rd,
+            Err(_) => {
+                errors.unreadable_dirs += 1;
                 continue;
             }
-            for child in node.children() {
-                let name = child.name();
-                let n = name.as_ref();
-                if n.starts_with('.') || SKIP_DIRS.contains(&n) {
-                    continue;
-                }
-                stack.push((path.join(n), child, depth + 1));
+        };
+        let mut children: Vec<PathBuf> = Vec::new();
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let n = name.to_string_lossy();
+            if is_skipped_dir(&n) {
+                continue;
+            }
+            let path = entry.path();
+            if std::fs::symlink_metadata(&path)
+                .ok()
+                .is_some_and(|m| m.file_type().is_dir())
+            {
+                children.push(path);
             }
         }
-        return Some(out);
+        children.sort();
+        for child in children {
+            stack.push((child, depth + 1));
+        }
     }
-    None
+    out
 }
 
-fn find_node<'a>(tree: &'a DirTree, target: &Path) -> Option<(PathBuf, DirectoryRef<'a>)> {
-    let node = tree.node.find(&tree.root, target)?;
-    Some((target.to_path_buf(), node))
+fn collect_project_pins(project: &Path, out: &mut Vec<Pin>, errors: &mut PinErrors) {
+    let rd = match std::fs::read_dir(project) {
+        Ok(rd) => rd,
+        Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => return,
+        Err(_) => {
+            errors.unreadable_dirs += 1;
+            return;
+        }
+    };
+
+    let mut matched: Vec<(&'static PinSource, PathBuf)> = Vec::new();
+    for entry in rd.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if let Some(source) = PIN_SOURCES
+            .iter()
+            .find(|s| name_str.eq_ignore_ascii_case(s.filename))
+        {
+            matched.push((source, entry.path()));
+        }
+    }
+    matched.sort_by(|a, b| a.1.cmp(&b.1));
+    for (source, path) in matched {
+        (source.read)(source, project, &path, out, errors);
+    }
 }
 
-/// Versions the managers themselves select. A lazily loaded manager (common
-/// for nvm) is in no shell's `PATH` until first use, so probes miss it.
-fn collect_manager_defaults(home: &Path, out: &mut Vec<ExtraPin>) {
-    let mut add = |source: PathBuf, runtime: &str, version: String| {
-        out.push(ExtraPin {
-            project: PathBuf::from("manager default"),
-            source,
+fn read_optional_file(path: &Path) -> Result<Option<String>, std::io::Error> {
+    match util::read_regular_text(path) {
+        Ok(text) => Ok(Some(text)),
+        Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// Read version defaults configured directly in each manager.
+fn collect_manager_defaults(
+    paths: &Paths,
+    env: &ManagerEnv,
+    out: &mut Vec<Pin>,
+    errors: &mut PinErrors,
+) {
+    let home = &paths.home;
+    let default_proj = Path::new("manager default");
+    let mut add = |manager: &'static [&'static str], runtime: &str, version: String| {
+        out.push(Pin {
+            project: default_proj.to_path_buf(),
             runtime: runtime.into(),
-            declared_version: Some(version),
+            spec: version,
+            default_of: Some(manager),
         });
     };
-    for (file, runtime) in [(".nvm/alias/default", "node"), (".pyenv/version", "python")] {
-        let source = home.join(file);
-        for version in std::fs::read_to_string(&source)
-            .unwrap_or_default()
-            .split_whitespace()
-        {
-            add(source.clone(), runtime, version.into());
+
+    // nvm default alias (including simple chained aliases under ~/.nvm/alias/).
+    let nvm_default = home.join(".nvm/alias/default");
+    match read_optional_file(&nvm_default) {
+        Ok(Some(text)) => {
+            let mut cur = text.trim().to_string();
+            for _ in 0..6 {
+                if cur.is_empty() {
+                    break;
+                }
+                add(&["nvm"], "node", cur.clone());
+                if cur.contains('/') || cur.contains("..") {
+                    break;
+                }
+                let next_path = home.join(".nvm/alias").join(&cur);
+                match read_optional_file(&next_path) {
+                    Ok(Some(next)) => {
+                        let next = next.trim().to_string();
+                        if next == cur || next.is_empty() {
+                            break;
+                        }
+                        cur = next;
+                    }
+                    Ok(None) => break,
+                    Err(_) => {
+                        errors.record_runtime("node");
+                        break;
+                    }
+                }
+            }
         }
+        Ok(None) => {}
+        Err(_) => errors.record_runtime("node"),
     }
-    let source = home.join(".config/mise/config.toml");
-    let tools = std::fs::read_to_string(&source)
-        .ok()
-        .and_then(|text| toml::from_str::<toml::Value>(&text).ok())
-        .and_then(|v| v.get("tools")?.as_table().cloned())
-        .unwrap_or_default();
-    for (tool, spec) in tools {
-        // mise names install folders `npm-prettier` for `npm:prettier`.
-        let (runtime, _) = super::discover::normalize_runtime(&tool.replace([':', '/'], "-"));
-        let specs = match spec {
-            toml::Value::Array(items) => items,
-            one => vec![one],
-        };
-        for spec in specs {
-            let version = spec.as_str().or_else(|| spec.get("version")?.as_str());
-            add(source.clone(), &runtime, version.unwrap_or("latest").into());
+
+    // pyenv global version(s)
+    match read_optional_file(&home.join(".pyenv/version")) {
+        Ok(Some(text)) => {
+            for version in text.split_whitespace() {
+                if !version.starts_with('#') {
+                    add(&["pyenv"], "python", version.into());
+                }
+            }
+        }
+        Ok(None) => {}
+        Err(_) => errors.record_runtime("python"),
+    }
+
+    // Volta user default (~/.volta/tools/user/platform.json)
+    match read_optional_file(&home.join(".volta/tools/user/platform.json")) {
+        Ok(Some(text)) => match serde_json::from_str::<serde_json::Value>(&text) {
+            Ok(val) => {
+                if let Some(node_val) = val.get("node").filter(|v| !v.is_null()) {
+                    let ver = node_val
+                        .as_str()
+                        .or_else(|| node_val.get("runtime").and_then(|r| r.as_str()))
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    if let Some(v) = ver {
+                        add(&["volta"], "node", v.to_string());
+                    } else {
+                        errors.record_runtime("node");
+                    }
+                }
+            }
+            Err(_) => errors.record_runtime("node"),
+        },
+        Ok(None) => {}
+        Err(_) => errors.record_runtime("node"),
+    }
+
+    // uv global Python pin
+    let uv_global = env
+        .xdg_config_home
+        .as_deref()
+        .map(|d| expand_path(d, paths).join("uv/.python-version"))
+        .unwrap_or_else(|| home.join(".config/uv/.python-version"));
+    let uv_start = out.len();
+    read_version_file(
+        pin_source(".python-version"),
+        default_proj,
+        &uv_global,
+        out,
+        errors,
+    );
+    for p in &mut out[uv_start..] {
+        p.default_of = Some(&["uv"]);
+    }
+
+    // asdf / mise global ~/.tool-versions
+    let tv_start = out.len();
+    read_tool_versions(
+        pin_source(".tool-versions"),
+        default_proj,
+        &home.join(".tool-versions"),
+        out,
+        errors,
+    );
+    for p in &mut out[tv_start..] {
+        p.default_of = Some(&["mise", "asdf"]);
+    }
+
+    // mise global config files
+    let mise_source = pin_source("mise.toml");
+    for cfg in env.mise_global_config_files(paths) {
+        let start = out.len();
+        read_mise_toml(mise_source, default_proj, &cfg, out, errors);
+        for p in &mut out[start..] {
+            p.default_of = Some(&["mise"]);
         }
     }
 }
 
-/// Read pin formats that `projects.rs` skips (`.nvmrc`, TOML-format
-/// `rust-toolchain`, and non-string `[tools]` entries in `mise.toml`).
-fn collect_extra_pins(project: &Path, out: &mut Vec<ExtraPin>) {
-    // .nvmrc -> node
-    let nvmrc = project.join(".nvmrc");
-    if let Ok(text) = std::fs::read_to_string(&nvmrc) {
-        let v = text.trim();
-        if !v.is_empty() {
-            out.push(ExtraPin {
+fn pin_source(filename: &str) -> &'static PinSource {
+    PIN_SOURCES
+        .iter()
+        .find(|s| s.filename == filename)
+        .expect("built-in pin source must exist in PIN_SOURCES")
+}
+
+fn expand_path(path: &Path, paths: &Paths) -> PathBuf {
+    path.to_str()
+        .map(|s| paths.expand(s))
+        .unwrap_or_else(|| path.to_path_buf())
+}
+
+fn single_runtime(source: &PinSource) -> &'static str {
+    match source.affects {
+        AffectedRuntimes::Only([rt]) => rt,
+        _ => unreachable!("single-runtime reader must declare one runtime"),
+    }
+}
+
+fn read_version_file(
+    source: &PinSource,
+    project: &Path,
+    path: &Path,
+    out: &mut Vec<Pin>,
+    errors: &mut PinErrors,
+) {
+    let text = match read_optional_file(path) {
+        Ok(Some(t)) => t,
+        Ok(None) => return,
+        Err(_) => {
+            errors.record_file(source.affects);
+            return;
+        }
+    };
+    let runtime = single_runtime(source);
+    let mut found = false;
+    for line in text.lines() {
+        let line = line.split('#').next().unwrap_or(line).trim();
+        for token in line.split_whitespace() {
+            found = true;
+            out.push(Pin {
                 project: project.to_path_buf(),
-                source: nvmrc,
-                runtime: "node".into(),
-                declared_version: Some(v.to_string()),
+                runtime: runtime.into(),
+                spec: token.to_string(),
+                default_of: None,
             });
         }
     }
+    if !found {
+        errors.record_file(source.affects);
+    }
+}
 
-    // Legacy `rust-toolchain` file in TOML format (`[toolchain]\nchannel = ...`)
-    let rust_tc = project.join("rust-toolchain");
-    if let Ok(text) = std::fs::read_to_string(&rust_tc) {
-        if text.trim_start().starts_with('[') {
-            if let Ok(val) = toml::from_str::<toml::Value>(&text) {
-                if let Some(ch) = val
-                    .get("toolchain")
-                    .and_then(|t| t.get("channel"))
-                    .and_then(|c| c.as_str())
-                {
-                    out.push(ExtraPin {
-                        project: project.to_path_buf(),
-                        source: rust_tc,
-                        runtime: "rust".into(),
-                        declared_version: Some(ch.to_string()),
-                    });
-                }
-            }
+fn read_tool_versions(
+    source: &PinSource,
+    project: &Path,
+    path: &Path,
+    out: &mut Vec<Pin>,
+    errors: &mut PinErrors,
+) {
+    let text = match read_optional_file(path) {
+        Ok(Some(t)) => t,
+        Ok(None) => return,
+        Err(_) => {
+            errors.record_file(source.affects);
+            return;
+        }
+    };
+    for line in text.lines() {
+        let line = line.split('#').next().unwrap_or(line).trim();
+        let mut it = line.split_whitespace();
+        let Some(tool) = it.next() else { continue };
+        let (runtime, _) = normalize_runtime(tool);
+        for ver in it {
+            out.push(Pin {
+                project: project.to_path_buf(),
+                runtime: runtime.clone(),
+                spec: ver.to_string(),
+                default_of: None,
+            });
         }
     }
+}
 
-    // Array/table tool specs in `.mise.toml` / `mise.toml`
-    for mise in [".mise.toml", "mise.toml"] {
-        let path = project.join(mise);
-        let Ok(text) = std::fs::read_to_string(&path) else {
-            continue;
+fn read_mise_toml(
+    source: &PinSource,
+    project: &Path,
+    path: &Path,
+    out: &mut Vec<Pin>,
+    errors: &mut PinErrors,
+) {
+    let text = match read_optional_file(path) {
+        Ok(Some(t)) => t,
+        Ok(None) => return,
+        Err(_) => {
+            errors.record_file(source.affects);
+            return;
+        }
+    };
+    let Ok(table) = toml::from_str::<toml::Table>(&text) else {
+        errors.record_file(source.affects);
+        return;
+    };
+    let Some(tools) = table.get("tools").and_then(|v| v.as_table()) else {
+        return;
+    };
+    for (tool, spec) in tools {
+        let stripped = tool.strip_prefix("core:").unwrap_or(tool);
+        let (runtime, _) = normalize_runtime(&stripped.replace([':', '/'], "-"));
+        let items: Vec<&toml::Value> = match spec {
+            toml::Value::Array(arr) => arr.iter().collect(),
+            one => vec![one],
         };
-        let Ok(val) = toml::from_str::<toml::Value>(&text) else {
-            continue;
-        };
-        let Some(tools) = val.get("tools").and_then(|t| t.as_table()) else {
-            continue;
-        };
-        for (tool, spec) in tools {
-            let (runtime, _) = super::discover::normalize_runtime(tool);
-            match spec {
-                toml::Value::Array(items) => {
-                    for item in items {
-                        let ver = item.as_str().map(str::to_string).or_else(|| {
-                            item.get("version")
-                                .and_then(|v| v.as_str())
-                                .map(str::to_string)
-                        });
-                        out.push(ExtraPin {
-                            project: project.to_path_buf(),
-                            source: path.clone(),
-                            runtime: runtime.clone(),
-                            declared_version: ver,
-                        });
-                    }
-                }
-                toml::Value::Table(tbl) => {
-                    let ver = tbl
-                        .get("version")
+        for item in items {
+            let ver = item
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .or_else(|| {
+                    item.get("version")
                         .and_then(|v| v.as_str())
-                        .map(str::to_string);
-                    out.push(ExtraPin {
-                        project: project.to_path_buf(),
-                        source: path.clone(),
-                        runtime,
-                        declared_version: ver,
-                    });
-                }
-                _ => {}
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                })
+                .or_else(|| {
+                    item.get("version")
+                        .and_then(|v| v.as_integer())
+                        .map(|n| n.to_string())
+                })
+                .or_else(|| item.as_integer().map(|n| n.to_string()));
+            if let Some(ver) = ver {
+                out.push(Pin {
+                    project: project.to_path_buf(),
+                    runtime: runtime.clone(),
+                    spec: ver,
+                    default_of: None,
+                });
             }
         }
     }
 }
 
-/// Tool keys in `ProjectIndex` that correspond to a canonical runtime name.
-fn pin_lookup_names(runtime: &str) -> Vec<&str> {
-    match runtime {
-        "node" => vec!["node", "nodejs"],
-        "python" => vec!["python", "python3"],
-        "bun" => vec!["bun"],
-        "go" => vec!["go", "golang"],
-        "ruby" => vec!["ruby"],
-        "deno" => vec!["deno"],
-        "java" => vec!["java", "openjdk"],
-        "rust" => vec!["rust", "rustc"],
-        other => vec![other],
+fn parse_rust_toolchain_toml_text(
+    source: &PinSource,
+    project: &Path,
+    text: &str,
+    out: &mut Vec<Pin>,
+    errors: &mut PinErrors,
+) {
+    let Ok(table) = toml::from_str::<toml::Table>(text) else {
+        errors.record_file(source.affects);
+        return;
+    };
+    if let Some(ch) = table
+        .get("toolchain")
+        .and_then(|t| t.as_table())
+        .and_then(|t| t.get("channel"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        out.push(Pin {
+            project: project.to_path_buf(),
+            runtime: "rust".into(),
+            spec: ch.to_string(),
+            default_of: None,
+        });
+    }
+}
+
+fn read_rust_toolchain_toml(
+    source: &PinSource,
+    project: &Path,
+    path: &Path,
+    out: &mut Vec<Pin>,
+    errors: &mut PinErrors,
+) {
+    let text = match read_optional_file(path) {
+        Ok(Some(t)) => t,
+        Ok(None) => return,
+        Err(_) => {
+            errors.record_file(source.affects);
+            return;
+        }
+    };
+    parse_rust_toolchain_toml_text(source, project, &text, out, errors);
+}
+
+fn read_rust_toolchain(
+    source: &PinSource,
+    project: &Path,
+    path: &Path,
+    out: &mut Vec<Pin>,
+    errors: &mut PinErrors,
+) {
+    let text = match read_optional_file(path) {
+        Ok(Some(t)) => t,
+        Ok(None) => return,
+        Err(_) => {
+            errors.record_file(source.affects);
+            return;
+        }
+    };
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        errors.record_file(source.affects);
+        return;
+    }
+    if trimmed.starts_with('[') || trimmed.lines().count() > 1 {
+        parse_rust_toolchain_toml_text(source, project, &text, out, errors);
+    } else if !trimmed.starts_with('#') && !trimmed.contains(char::is_whitespace) {
+        out.push(Pin {
+            project: project.to_path_buf(),
+            runtime: "rust".into(),
+            spec: trimmed.to_string(),
+            default_of: None,
+        });
+    }
+}
+
+fn read_package_json(
+    source: &PinSource,
+    project: &Path,
+    path: &Path,
+    out: &mut Vec<Pin>,
+    errors: &mut PinErrors,
+) {
+    let text = match read_optional_file(path) {
+        Ok(Some(t)) => t,
+        Ok(None) => return,
+        Err(_) => {
+            errors.record_file(source.affects);
+            return;
+        }
+    };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(&text) else {
+        errors.record_file(source.affects);
+        return;
+    };
+    let Some(root) = val.as_object() else {
+        errors.record_file(source.affects);
+        return;
+    };
+
+    if let Some(volta) = root.get("volta").and_then(|v| v.as_object()) {
+        for (key, runtime) in [
+            ("node", "node"),
+            ("npm", "npm"),
+            ("pnpm", "pnpm"),
+            ("yarn", "yarn"),
+        ] {
+            if let Some(ver) = volta
+                .get(key)
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                out.push(Pin {
+                    project: project.to_path_buf(),
+                    runtime: runtime.into(),
+                    spec: ver.to_string(),
+                    default_of: None,
+                });
+            }
+        }
+    }
+
+    if let Some(pm) = root
+        .get("packageManager")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if let Some((t, v)) = pm.split_once('@') {
+            let v = v.split('+').next().unwrap_or(v).trim();
+            if !t.trim().is_empty() && !v.is_empty() {
+                let (runtime, _) = normalize_runtime(t.trim());
+                out.push(Pin {
+                    project: project.to_path_buf(),
+                    runtime,
+                    spec: v.to_string(),
+                    default_of: None,
+                });
+            }
+        }
+    }
+
+    if let Some(engines) = root.get("engines").and_then(|v| v.as_object()) {
+        for (k, v) in engines {
+            let Some(rt) = package_json_engine_runtime(k) else {
+                continue;
+            };
+            if let Some(spec) = v.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                out.push(Pin {
+                    project: project.to_path_buf(),
+                    runtime: rt.into(),
+                    spec: spec.to_string(),
+                    default_of: None,
+                });
+            }
+        }
+    }
+}
+
+fn package_json_engine_runtime(key: &str) -> Option<&'static str> {
+    match key.to_ascii_lowercase().as_str() {
+        "node" | "nodejs" => Some("node"),
+        "bun" => Some("bun"),
+        "npm" => Some("npm"),
+        "pnpm" => Some("pnpm"),
+        "yarn" => Some("yarn"),
+        "deno" => Some("deno"),
+        _ => None,
     }
 }
 
 impl RuntimePins {
+    pub(crate) fn incompleteness_for(&self, runtime: &str) -> Option<String> {
+        self.errors.summary_for(runtime)
+    }
+
     pub(crate) fn matching(
         &self,
+        manager: &str,
         runtime: &str,
         version: &str,
         aliases: &[String],
     ) -> Vec<MatchedPin> {
-        let names = pin_lookup_names(runtime);
         let mut matched: Vec<MatchedPin> = Vec::new();
-
-        for pref in self.index.version_pins(&names) {
-            if self.is_replaced_by_extra(&pref) {
+        for pin in &self.pins {
+            if pin.default_of.is_some_and(|m| !m.contains(&manager)) {
                 continue;
             }
-            if pin_matches(runtime, version, aliases, pref.declared_version.as_deref()) {
+            if pin.runtime == runtime && pin_matches(runtime, version, aliases, &pin.spec) {
                 matched.push(MatchedPin {
-                    project: pref.project,
-                    source: pref.source,
-                    spec: pref.declared_version,
+                    project: pin.project.clone(),
+                    spec: pin.spec.clone(),
+                    is_default: pin.default_of.is_some(),
                 });
             }
         }
-
-        for extra in &self.extra {
-            if extra.runtime == runtime
-                && pin_matches(runtime, version, aliases, extra.declared_version.as_deref())
-            {
-                matched.push(MatchedPin {
-                    project: extra.project.clone(),
-                    source: extra.source.clone(),
-                    spec: extra.declared_version.clone(),
-                });
-            }
-        }
-
         matched.sort_by(|a, b| {
-            (&a.project, &a.source, &a.spec).cmp(&(&b.project, &b.source, &b.spec))
+            (a.is_default, &a.project, &a.spec).cmp(&(b.is_default, &b.project, &b.spec))
         });
         matched.dedup();
         matched
     }
-
-    /// When `projects.rs` produced a `declared_version: None` placeholder for a
-    /// non-string `mise.toml` entry that we parsed concretely into `self.extra`,
-    /// prefer the concrete `extra` pins instead of letting the `None`
-    /// placeholder wildly pin every version.
-    fn is_replaced_by_extra(&self, pref: &ProjectRef) -> bool {
-        pref.declared_version.is_none()
-            && pref.kind == "tool_versions"
-            && self
-                .extra
-                .iter()
-                .any(|e| e.source == pref.source && e.project == pref.project)
-    }
 }
 
-/// Fail-closed pin match: returns `true` (pinned) UNLESS we can prove `pin`
-/// does NOT match `installed_version` (or any of `aliases`).
+/// Informational pin match: returns `true` when `pin` matches
+/// `installed_version` or any of `aliases`.
 pub(crate) fn pin_matches(
     runtime: &str,
     installed_version: &str,
     aliases: &[String],
-    pin: Option<&str>,
+    pin: &str,
 ) -> bool {
-    let Some(raw_pin) = pin.map(str::trim).filter(|s| !s.is_empty()) else {
-        return true;
-    };
-
-    if installed_version.eq_ignore_ascii_case("unknown") {
-        // Cannot prove an unknown version does not match a pin.
-        return true;
+    let raw_pin = pin.trim();
+    if raw_pin.is_empty() || installed_version.eq_ignore_ascii_case("unknown") {
+        return false;
     }
 
     if runtime == "rust" {
@@ -393,7 +880,30 @@ pub(crate) fn pin_matches(
     }
 
     let inst_norm = normalize_version_str(installed_version);
-    let pin_norm = raw_pin.trim_start_matches(['v', 'V', '=']).trim();
+    let mut pin_norm = raw_pin.trim_start_matches(['v', 'V', '=']).trim();
+    if runtime == "go" {
+        if let Some(rest) = pin_norm
+            .strip_prefix("go")
+            .filter(|r| r.starts_with(|c: char| c.is_ascii_digit()))
+        {
+            pin_norm = rest;
+        }
+    } else if runtime == "ruby" {
+        if let Some(rest) = pin_norm
+            .strip_prefix("ruby-")
+            .filter(|r| r.starts_with(|c: char| c.is_ascii_digit()))
+        {
+            pin_norm = rest;
+        }
+    } else if runtime == "python" {
+        if let Some(rest) = pin_norm
+            .strip_prefix("cpython@")
+            .or_else(|| pin_norm.strip_prefix("cpython-"))
+            .filter(|r| r.starts_with(|c: char| c.is_ascii_digit()))
+        {
+            pin_norm = rest;
+        }
+    }
 
     if inst_norm.eq_ignore_ascii_case(pin_norm) || installed_version.eq_ignore_ascii_case(raw_pin) {
         return true;
@@ -406,41 +916,25 @@ pub(crate) fn pin_matches(
         return true;
     }
 
-    // Parse installed version numerically; if unparseable, fail closed.
     let Some(inst_nums) = parse_numeric_parts(&inst_norm) else {
-        return true;
+        return false;
     };
 
-    // 1. Simple numeric / wildcard prefix pin: `22`, `22.1`, `22.1.0`, `20.x`, `20.*`.
     if let Some(pin_nums) = parse_prefix_pin(pin_norm) {
-        if pin_nums.is_empty() {
-            return true;
-        }
-        return prefix_matches(&inst_nums, &pin_nums);
+        return !pin_nums.is_empty() && prefix_matches(&inst_nums, &pin_nums);
     }
 
-    // 2. Semver range (`^20`, `~1.5`, `>=20 <22`, `18 || 20`, `>=3.12,<3.14`).
-    if let Some(matched) = try_semver_range(&inst_nums, raw_pin) {
-        return matched;
-    }
-
-    // 3. Symbolic/unparseable pins (`lts/*`, `latest`, `lts/iron`, `system`, …):
-    // cannot prove a mismatch -> treat as pinned.
-    true
+    try_semver_range(&inst_nums, raw_pin).unwrap_or(false)
 }
 
 fn normalize_version_str(v: &str) -> String {
     let v = v.trim().trim_start_matches(['v', 'V']);
-    // Strip build metadata (`3.13.18+freethreaded`) and Homebrew revision (`26.15.1_2`).
     let v = v.split('+').next().unwrap_or(v);
     let v = v.split('_').next().unwrap_or(v);
     v.to_string()
 }
 
-/// Extract numeric dot-separated version parts (`20.5.0` -> `[20, 5, 0]`,
-/// `3.14.0a7` -> `[3, 14, 0]`).
 fn parse_numeric_parts(s: &str) -> Option<Vec<u64>> {
-    // Strip trailing prerelease like `-rc.1`
     let core = s.split('-').next().unwrap_or(s);
     let mut parts = Vec::new();
     for seg in core.split('.') {
@@ -453,9 +947,6 @@ fn parse_numeric_parts(s: &str) -> Option<Vec<u64>> {
     (!parts.is_empty()).then_some(parts)
 }
 
-/// Parse a pure numeric prefix pin (`22`, `22.1`, `22.1.0`, `20.x`, `20.*`).
-/// Returns `None` if the pin contains operators (`^`, `~`, `>`, `<`, `||`) or
-/// symbolic words (`lts/*`, `latest`).
 fn parse_prefix_pin(pin: &str) -> Option<Vec<u64>> {
     let mut parts = Vec::new();
     let mut saw_wildcard = false;
@@ -464,10 +955,7 @@ fn parse_prefix_pin(pin: &str) -> Option<Vec<u64>> {
             saw_wildcard = true;
             continue;
         }
-        if saw_wildcard {
-            return None;
-        }
-        if seg.is_empty() || !seg.chars().all(|c| c.is_ascii_digit()) {
+        if saw_wildcard || seg.is_empty() || !seg.chars().all(|c| c.is_ascii_digit()) {
             return None;
         }
         parts.push(seg.parse::<u64>().ok()?);
@@ -478,8 +966,6 @@ fn parse_prefix_pin(pin: &str) -> Option<Vec<u64>> {
 fn prefix_matches(installed: &[u64], pin: &[u64]) -> bool {
     for (i, &p) in pin.iter().enumerate() {
         let Some(&inst) = installed.get(i) else {
-            // Pin specifies more precision than installed has (e.g. pin 22.1.0
-            // vs installed 22.1): treat missing trailing zeros as 0, else fail closed.
             if p == 0 {
                 continue;
             }
@@ -497,24 +983,20 @@ fn try_semver_range(inst_nums: &[u64], raw_pin: &str) -> Option<bool> {
     let minor = inst_nums.get(1).copied().unwrap_or(0);
     let patch = inst_nums.get(2).copied().unwrap_or(0);
     let ver_str = format!("{major}.{minor}.{patch}");
-
-    // Try node_semver first (handles `^20`, `~1.5`, `>=20 <22`, `18 || 20`).
     let normalized_pin = raw_pin.trim();
+
     if let (Ok(v), Ok(range)) = (
         ver_str.parse::<node_semver::Version>(),
         normalized_pin.parse::<node_semver::Range>(),
     ) {
         return Some(range.satisfies(&v));
     }
-
-    // Try cargo/PEP-style comma-separated comparators (`>=3.12,<3.14`, `^20`).
     if let (Ok(v), Ok(req)) = (
         semver::Version::parse(&ver_str),
         semver::VersionReq::parse(normalized_pin),
     ) {
         return Some(req.matches(&v));
     }
-
     None
 }
 
@@ -553,9 +1035,8 @@ fn parse_rust_spec(raw: &str) -> RustSpec<'_> {
             };
         }
         if let Some(rest) = s.strip_prefix(ch).and_then(|r| r.strip_prefix('-')) {
-            if rest.len() >= 10 && is_iso_date(&rest[..10]) {
-                let date = &rest[..10];
-                let target = rest[10..].strip_prefix('-').filter(|t| !t.is_empty());
+            if let Some((date, tail)) = rest.split_at_checked(10).filter(|(d, _)| is_iso_date(d)) {
+                let target = tail.strip_prefix('-').filter(|t| !t.is_empty());
                 return RustSpec::Named {
                     channel: ch,
                     date: Some(date),
@@ -586,20 +1067,18 @@ fn parse_rust_spec(raw: &str) -> RustSpec<'_> {
     RustSpec::Custom(s)
 }
 
-/// Match a Rust channel/version/override pin against an installed rustup
-/// toolchain directory name (`1.90` -> `1.90.0-aarch64-apple-darwin`,
-/// `nightly` -> `nightly-2025-11-01-aarch64-apple-darwin`, etc.).
+/// Match a Rust channel/version pin against an installed rustup toolchain name.
 pub(crate) fn rust_spec_matches(installed: &str, pin: &str) -> bool {
     let installed = installed.trim();
     let pin = pin.trim();
-    if pin.is_empty() || installed.eq_ignore_ascii_case(pin) {
+    if pin.is_empty() {
+        return false;
+    }
+    if installed.eq_ignore_ascii_case(pin) {
         return true;
     }
 
-    let inst = parse_rust_spec(installed);
-    let want = parse_rust_spec(pin);
-
-    match (inst, want) {
+    match (parse_rust_spec(installed), parse_rust_spec(pin)) {
         (
             RustSpec::Named {
                 channel: ic,
@@ -620,9 +1099,6 @@ pub(crate) fn rust_spec_matches(installed: &str, pin: &str) -> bool {
                     return false;
                 }
             }
-            // Undated channel pin (e.g. `nightly`) matches both undated and
-            // dated toolchains (`nightly-2025-11-01-...`). A dated pin only
-            // matches that date.
             match pd {
                 Some(pd) => id == Some(pd),
                 None => true,
@@ -648,20 +1124,11 @@ pub(crate) fn rust_spec_matches(installed: &str, pin: &str) -> bool {
         (RustSpec::Named { .. }, RustSpec::Version { .. })
         | (RustSpec::Version { .. }, RustSpec::Named { .. }) => false,
         (RustSpec::Version { parts, .. }, RustSpec::Custom(p)) => {
-            if p.eq_ignore_ascii_case("latest") || p == "*" {
-                return true;
-            }
-            try_semver_range(&parts, p).unwrap_or(true)
-        }
-        (RustSpec::Named { .. }, RustSpec::Custom(p)) => {
-            p.eq_ignore_ascii_case("latest") || p == "*"
+            try_semver_range(&parts, p).unwrap_or(false)
         }
         (RustSpec::Custom(i), RustSpec::Custom(p)) => {
-            p.eq_ignore_ascii_case("latest")
-                || p == "*"
-                || i.eq_ignore_ascii_case(p)
-                || i.starts_with(&format!("{p}-"))
+            i.eq_ignore_ascii_case(p) || i.starts_with(&format!("{p}-"))
         }
-        (RustSpec::Custom(_), _) => true,
+        _ => false,
     }
 }

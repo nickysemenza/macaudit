@@ -41,7 +41,7 @@ pub fn render_lens(
         Axis::AppStorage => "App Storage",
     };
 
-    if axis == Axis::AppStorage && store.lens_view == ViewMode::Leftovers {
+    if axis == Axis::AppStorage && store.app_storage_leftovers {
         return render_section(app, ScannerId::AppStorage, theme, cx);
     }
 
@@ -147,7 +147,7 @@ pub fn render_lens(
                             false,
                             theme,
                             cx.listener(|this, _, _, cx| {
-                                this.store.lens_view = ViewMode::Leftovers;
+                                this.store.app_storage_leftovers = true;
                                 cx.notify();
                             }),
                         ))
